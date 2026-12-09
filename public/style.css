@@ -1,0 +1,235 @@
+/* RESET CSS CƠ BẢN */
+* {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+}
+
+body {
+    background-color: #f9f9f9;
+    color: #333;
+}
+
+a {
+    text-decoration: none;
+    color: inherit;
+}
+
+/* 1. NAVBAR */
+.navbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 20px 8%;
+    background-color: #fff;
+    box-shadow: 0 2px 5px rgba(0,0,0,0.1);
+    position: sticky;
+    top: 0;
+    z-index: 100;
+}
+
+.logo {
+    font-size: 24px;
+    font-weight: bold;
+    color: #333;
+}
+
+.logo span {
+    color: #ff4757;
+}
+
+.nav-links {
+    display: flex;
+    list-style: none;
+}
+
+.nav-links li {
+    margin: 0 15px;
+}
+
+.nav-links a {
+    font-weight: 500;
+    transition: color 0.3s;
+}
+
+.nav-links a:hover, .nav-links a.active {
+    color: #ff4757;
+}
+
+.cart-icon {
+    font-weight: bold;
+    background-color: #ff4757;
+    color: #fff;
+    padding: 8px 15px;
+    border-radius: 20px;
+}
+
+/* 2. HERO BANNER */
+.hero {
+    background-color: #eccc68; /* Màu nền thay thế cho ảnh */
+    height: 60vh;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    text-align: center;
+    padding: 0 20px;
+}
+
+.hero-content h1 {
+    font-size: 42px;
+    margin-bottom: 15px;
+    color: #2f3542;
+}
+
+.hero-content p {
+    font-size: 18px;
+    margin-bottom: 25px;
+    color: #57606f;
+}
+
+.btn-shop {
+    background-color: #2f3542;
+    color: #fff;
+    padding: 12px 30px;
+    font-weight: bold;
+    border-radius: 5px;
+    transition: background 0.3s;
+}
+
+.btn-shop:hover {
+    background-color: #ff4757;
+}
+
+/* TIÊU ĐỀ CHUNG CHO CÁC KHU VỰC */
+.section-title {
+    text-align: center;
+    margin: 40px 0 20px;
+    font-size: 28px;
+    position: relative;
+}
+
+/* 3. DANH MỤC */
+.categories {
+    padding: 20px 8%;
+}
+
+.category-grid {
+    display: flex;
+    justify-content: space-between;
+    gap: 20px;
+}
+
+.category-card {
+    flex: 1;
+    height: 120px;
+    background-color: #dfe4ea;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: transform 0.3s, background 0.3s;
+}
+
+.category-card:hover {
+    transform: translateY(-5px);
+    background-color: #ff4757;
+    color: #fff;
+}
+
+/* 4. SẢN PHẨM */
+.products {
+    padding: 20px 8%;
+}
+
+.product-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 20px;
+    justify-content: space-between;
+}
+
+.product-card {
+    background-color: #fff;
+    border: 1px solid #eee;
+    border-radius: 8px;
+    width: calc(25% - 15px); /* Chia đều 4 cột trên 1 hàng */
+    overflow: hidden;
+    box-shadow: 0 2px 5px rgba(0,0,0,0.05);
+    transition: transform 0.3s;
+}
+
+.product-card:hover {
+    transform: translateY(-5px);
+}
+
+.product-image {
+    height: 200px;
+    background-color: #f1f2f6;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    color: #a4b0be;
+    font-size: 14px;
+}
+
+.product-info {
+    padding: 15px;
+}
+
+.product-name {
+    font-size: 16px;
+    margin-bottom: 10px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis; /* Cắt ngắn chữ nếu quá dài */
+}
+
+.product-price {
+    color: #ff4757;
+    font-weight: bold;
+    font-size: 18px;
+    margin-bottom: 15px;
+}
+
+.btn-add-cart {
+    width: 100%;
+    padding: 10px;
+    background-color: transparent;
+    border: 1px solid #ff4757;
+    color: #ff4757;
+    font-weight: bold;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: all 0.3s;
+}
+
+.btn-add-cart:hover {
+    background-color: #ff4757;
+    color: #fff;
+}
+
+/* 5. FOOTER */
+footer {
+    background-color: #2f3542;
+    color: #f1f2f6;
+    text-align: center;
+    padding: 30px 20px;
+    margin-top: 50px;
+    font-size: 14px;
+}
+
+footer p {
+    margin-bottom: 5px;
+}
+
+html {
+    scroll-behavior: smooth;
+}
+
+/* Nếu header của bạn dùng position: sticky/fixed thì cần dòng này,
+   để tiêu đề section không bị header che mất khi cuộn tới */
+section, footer {
+    scroll-margin-top: 80px; /* chỉnh bằng chiều cao header của bạn */
+}

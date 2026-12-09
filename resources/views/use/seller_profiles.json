@@ -1,0 +1,22 @@
+{
+    "8": {
+        "phone": "0793568295",
+        "province_id": 13,
+        "ward_id": 22029,
+        "address_detail": "12 Lê Đại Thành"
+    },
+    "10": {
+        "phone": "",
+        "province_id": 12,
+        "ward_id": 33036,
+        "address_detail": "56 Lê Lợi",
+        "avatar": null
+    },
+    "11": {
+        "phone": "",
+        "province_id": 11,
+        "ward_id": 31755,
+        "address_detail": "345 Lê Đại Thành",
+        "avatar": null
+    }
+}
