@@ -1,59 +1,167 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+# KoraBox – Website thương mại điện tử nhiều gian hàng
 
-<p align="center">
-<a href="https://github.com/laravel/framework/actions"><img src="https://github.com/laravel/framework/workflows/tests/badge.svg" alt="Build Status"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/dt/laravel/framework" alt="Total Downloads"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/v/laravel/framework" alt="Latest Stable Version"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
-</p>
+KoraBox là sàn bán hàng gồm ba vai trò: **khách hàng**, **người bán** và **quản trị viên**. Dự án dùng Laravel 12 làm lớp định tuyến, còn phần nghiệp vụ viết bằng PHP thuần (PDO + MySQL) trong `resources/views/`.
 
-## About Laravel
+## Tính năng
 
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
+**Khách hàng**
+- Đăng ký, đăng nhập, quên mật khẩu, hồ sơ cá nhân.
+- Xem sản phẩm và gian hàng, chọn biến thể (màu, kích cỡ) có giá và tồn kho riêng.
+- Giỏ hàng, thêm nhanh, chọn sản phẩm cần thanh toán.
+- Mã giảm giá sản phẩm và phí vận chuyển.
+- Thanh toán COD, VietQR hoặc VNPay.
+- Lịch sử đơn hàng, theo dõi đơn trên bản đồ, thông báo.
+- Đánh giá sản phẩm, nhắn tin với người bán, trợ lý trả lời tự động theo từ khóa (giá, tồn kho).
 
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
+**Người bán** (`/use`)
+- Đăng ký gian hàng (chờ quản trị viên duyệt).
+- Quản lý sản phẩm, ảnh, biến thể, danh mục.
+- Xử lý đơn hàng, thống kê, tin nhắn.
+- Tạo mã giảm giá, cập nhật hồ sơ và tài khoản ngân hàng.
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
+**Quản trị viên** (`/use/admin.php`)
+- Tổng quan hệ thống.
+- Khóa, mở khóa, đặt lại mật khẩu khách hàng.
+- Duyệt, từ chối, khóa gian hàng.
+- Quản lý danh sách ngân hàng.
 
-## Learning Laravel
+## Yêu cầu
+- PHP 8.2 trở lên, có `pdo_mysql` và `mbstring`; bật `allow_url_fopen`.
+- Composer.
+- MariaDB (có sẵn trong XAMPP). Một số file SQL dùng `ADD COLUMN IF NOT EXISTS`, MySQL không hỗ trợ cú pháp này.
 
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework. You can also check out [Laravel Learn](https://laravel.com/learn), where you will be guided through building a modern Laravel application.
+Không cần Node.js để chạy các trang của cửa hàng.
 
-If you don't feel like reading, [Laracasts](https://laracasts.com) can help. Laracasts contains thousands of video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
+## Cài đặt
 
-## Laravel Sponsors
+### 1. Cài thư viện
+```bash
+composer install
+```
 
-We would like to extend our thanks to the following sponsors for funding Laravel development. If you are interested in becoming a sponsor, please visit the [Laravel Partners program](https://partners.laravel.com).
+### 2. Chuẩn bị cơ sở dữ liệu
+Tạo CSDL `ecommerce_db` với bảng mã `utf8mb4`.
 
-### Premium Partners
+> **Lưu ý:** mã nguồn hiện **không có** lệnh tạo các bảng gốc `users_new`, `products`, `product_images`, `categories`, `provinces`, `wards`. Bạn cần nhập bản sao lưu CSDL có sẵn các bảng này (xuất từ phpMyAdmin). `php artisan migrate` không tạo chúng.
 
-- **[Vehikl](https://vehikl.com)**
-- **[Tighten Co.](https://tighten.co)**
-- **[Kirschbaum Development Group](https://kirschbaumdevelopment.com)**
-- **[64 Robots](https://64robots.com)**
-- **[Curotec](https://www.curotec.com/services/technologies/laravel)**
-- **[DevSquad](https://devsquad.com/hire-laravel-developers)**
-- **[Redberry](https://redberry.international/laravel-development)**
-- **[Active Logic](https://activelogic.com)**
+Sau khi có bảng gốc, ứng dụng tự bổ sung phần lớn bảng và cột còn thiếu khi truy cập. Nếu tài khoản MySQL không có quyền `ALTER`/`CREATE`, chạy thủ công các file `migration_*.sql` trong `resources/views/`.
 
-## Contributing
+File `database.sql` là script cập nhật, không phải bản cài đặt đầy đủ. Hãy đọc và chạy từng phần, không chạy cả file một lần trên CSDL mới.
 
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
+Thông tin kết nối của các trang PHP được khai báo trực tiếp tại **hai file**, không lấy từ `.env`:
+- `resources/views/db.php`
+- `resources/views/use/db.php`
 
-## Code of Conduct
+Mặc định: host `localhost`, user `root`, mật khẩu rỗng.
 
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
+### 3. Tạo file `.env`
+Tạo file `.env` ở thư mục gốc:
 
-## Security Vulnerabilities
+```env
+APP_NAME=KoraBox
+APP_ENV=local
+APP_KEY=
+APP_DEBUG=true
+APP_URL=http://127.0.0.1:8000
+SESSION_DRIVER=file
+CACHE_STORE=file
 
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
+# VNPay sandbox
+VNPAY_TMN_CODE=
+VNPAY_HASH_SECRET=
+VNPAY_PAY_URL=https://sandbox.vnpaytest.vn/paymentv2/vpcpay.html
+VNPAY_BANKCODE=
+VNPAY_DEBUG=false
+APP_PUBLIC_URL=
 
-## License
+# VietQR + SePay
+VIETQR_ACCOUNT_NO=
+VIETQR_ACCOUNT_NAME=
+SEPAY_API_KEY=
 
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+# Gửi email
+MAIL_HOST=smtp.gmail.com
+MAIL_PORT=587
+MAIL_USERNAME=
+MAIL_PASSWORD=
+MAIL_FROM_ADDRESS=
+MAIL_FROM_NAME=KoraBox
+```
+
+Sau đó tạo khóa ứng dụng:
+```bash
+php artisan key:generate
+```
+
+> Hãy điền đủ `VIETQR_ACCOUNT_NO` và `VIETQR_ACCOUNT_NAME`. Nếu thiếu hai dòng này, mã nguồn dùng tài khoản mặc định được ghi sẵn trong code.
+
+### 4. Chạy
+```bash
+php artisan serve
+```
+
+| Trang | Địa chỉ |
+|---|---|
+| Cửa hàng | http://127.0.0.1:8000 |
+| Người bán | http://127.0.0.1:8000/use/login.php |
+| Quản trị | http://127.0.0.1:8000/use/admin.php |
+
+### 5. Tạo tài khoản quản trị
+Trên máy local, mở `http://127.0.0.1:8000/use/create_admin.php`. Trang này tạo hoặc đặt lại tài khoản `admin` / `Admin@123`.
+
+**Đăng nhập xong hãy xóa `resources/views/use/create_admin.php`** và không dùng mật khẩu mặc định khi triển khai thật.
+
+## Thanh toán
+
+| Phương thức | Cách hoạt động |
+|---|---|
+| COD | Trả tiền khi nhận hàng. |
+| Quét mã QR (VietQR) | **Chuyển khoản thật** đến tài khoản Vietcombank đã cấu hình. SePay gọi webhook để xác nhận. |
+| Nhập thẻ (VNPay) | Chuyển sang cổng VNPay. Với URL sandbox thì không trừ tiền thật. |
+
+- Trên trang checkout, chọn thanh toán online qua VNPay, sau đó chọn một trong hai nút QR hoặc thẻ. Người bán cần đăng ký tài khoản ngân hàng thì khách mới thanh toán online được.
+- Giỏ hàng nhiều gian hàng được tách thành nhiều đơn và thanh toán một lần.
+- Đăng ký sandbox VNPay: https://sandbox.vnpayment.vn/devreg/
+- Webhook SePay: `https://<tên-miền>/sepay_webhook.php`, xác thực bằng header `Authorization: Apikey <SEPAY_API_KEY>`.
+- IPN VNPay: `https://<tên-miền>/vnpay_ipn.php`.
+- Khi thử webhook hoặc IPN trên localhost, cần một đường dẫn công khai (ví dụ ngrok) và đặt `APP_PUBLIC_URL`.
+
+## Phí vận chuyển
+Tọa độ lấy từ OpenStreetMap Nominatim, quãng đường lấy từ OSRM (dự phòng: đường chim bay × 1,3).
+
+| Quãng đường | Phí |
+|---|---|
+| 5 km đầu | 15.000đ |
+| Trên 5 đến 50 km | thêm 2.000đ/km |
+| Trên 50 km | thêm 700đ/km |
+| Tối đa | 150.000đ |
+| Không định vị được | 30.000đ |
+
+Chỉnh biểu phí trong `resources/views/config.php`.
+
+## Quên mật khẩu
+- Khách hàng: `/forgot_password.php`
+- Người bán: `/use/forgot_password.php`
+
+Liên kết đặt lại hết hạn sau 30 phút, chỉ dùng một lần, tối đa 3 yêu cầu mỗi giờ. Với Gmail, `MAIL_PASSWORD` là mật khẩu ứng dụng 16 ký tự.
+
+Route `/mail_test.php` (chỉ chạy trên localhost) dùng để thử SMTP. Hãy xóa route này trong `routes/web.php` sau khi thử xong.
+
+## Cấu trúc thư mục
+
+```
+app/Http/Controllers/ShopController.php  Nạp và chạy các file PHP, phục vụ ảnh tải lên
+routes/web.php                           Định tuyến
+public/                                  CSS, logo, điểm vào index.php
+resources/views/                         Trang khách hàng, thư viện, file SQL
+resources/views/use/                     Trang người bán và quản trị
+resources/views/use/uploads/             Ảnh sản phẩm tải lên
+```
+
+Khi thêm trang PHP mới, phải khai báo tên file trong `CUSTOMER_FILES` hoặc `SELLER_FILES` của `ShopController`, nếu không sẽ báo lỗi 404.
+
+## Lưu ý bảo mật trước khi triển khai
+- Không đưa `.env`, `_.env` hoặc khóa bí mật lên Git hay file nén chia sẻ.
+- Đặt `APP_DEBUG=false` và dùng tài khoản CSDL có mật khẩu.
+- CSRF của Laravel đang tắt cho mọi route, nên mỗi form PHP phải tự kiểm tra token CSRF.
+- Xóa `create_admin.php` và route `/mail_test.php`.
