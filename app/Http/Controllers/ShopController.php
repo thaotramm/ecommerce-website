@@ -7,14 +7,22 @@ use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 class ShopController extends Controller
 {
-    private const CUSTOMER_FILES = [
+        private const CUSTOMER_FILES = [
         'index',
         'product',
         'cart',
         'cart_action',
         'checkout',
+        'checkout_quote',
         'orders',
-        'payment_sandbox',
+        'payment',
+        'sepay_webhook',
+        'vnpay_pay',
+        'vnpay_return',
+        'vnpay_ipn',
+        'track_order',
+        'forgot_password',
+        'reset_password',
         'shop',
         'profile',
         'login',
@@ -22,6 +30,7 @@ class ShopController extends Controller
         'logout',
         'notifications',
         'locations',
+        'chat_api',
     ];
 
     private const SELLER_FILES = [
@@ -32,6 +41,9 @@ class ShopController extends Controller
         'logout',
         'get_wards',
         'create_admin',
+        'coupons',
+        'forgot_password',
+        'reset_password',
     ];
 
     public function index(): Response

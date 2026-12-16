@@ -79,6 +79,9 @@ if (!empty($products)) {
 }
 // --------------------------------
 
+// --- Dữ liệu cho hộp thoại chọn phân loại (màu / kích cỡ) khi bấm "Thêm vào giỏ" ---
+$quick = build_quick_add_data($pdo, $products);
+
 
 // Mỗi shop tạo danh mục riêng (cùng tên vẫn là các dòng khác nhau trong DB),
 // nên khi hiển thị cho khách phải gộp các danh mục trùng tên thành 1.
@@ -335,12 +338,35 @@ include 'header.php';
 
             <div class="product-info">
                 <h3 class="product-name"><a href="product.php?id=<?= $p['id'] ?>"><?= e($p['name']) ?></a></h3>
-                <p class="product-price"><?= money($p['price']) ?></p>
+                 <?php
+                $origPrice = (float)$p['price'];
+                $salePrice = isset($p['sale_price']) && $p['sale_price'] > 0 && $p['sale_price'] < $origPrice ? (float)$p['sale_price'] : null;
+                $discountPercent = $salePrice ? round((($origPrice - $salePrice) / $origPrice) * 100) : 0;
+                ?>
+
+                <?php if ($salePrice): ?>
+                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin: 4px 0;">
+                        <span style="color:#e53935; font-weight:700; font-size:16px;">
+                            <?= number_format($salePrice, 0, ',', '.') ?> đ
+                        </span>
+                        <span style="color:#888; text-decoration:line-through; font-size:13px;">
+                            <?= number_format($origPrice, 0, ',', '.') ?> đ
+                        </span>
+                        <span style="background:#ffebee; color:#d32f2f; font-size:11px; font-weight:700; padding:2px 6px; border-radius:4px;">
+                            -<?= $discountPercent ?>%
+                        </span>
+                    </div>
+                <?php else: ?>
+                    <p class="product-price"><?= money($origPrice) ?></p>
+                <?php endif; ?>
                 <p class="product-meta">
                     <span class="star"><?= $p['review_count'] ? '★ ' . $p['avg_rating'] . ' (' . $p['review_count'] . ')' : 'Chưa có đánh giá' ?></span>
                     <span>Đã bán <?= (int)$p['sold'] ?></span>
                 </p>
-                <?php if ($p['stock'] > 0): ?>
+                <?php if ($p['stock'] > 0 && !empty($quick[(int)$p['id']])): ?>
+                    <!-- Có phân loại: mở hộp thoại chọn màu / kích cỡ, bấm xác nhận mới thêm vào giỏ -->
+                    <button class="btn-add-cart" type="button" data-quick="<?= (int)$p['id'] ?>">Thêm vào giỏ</button>
+                <?php elseif ($p['stock'] > 0): ?>
                 <form method="post" action="cart_action.php">
                     <?= shop_csrf_field() ?>
                     <input type="hidden" name="action" value="add">
@@ -365,6 +391,8 @@ include 'header.php';
     </div>
     <?php endif; endif; ?>
 </section>
+
+<?php $quickBack = qs(); include 'quick_add.php'; ?>
 
 <?php
 // Script tô đỏ menu khi cuộn (giữ nguyên từ bản cũ)

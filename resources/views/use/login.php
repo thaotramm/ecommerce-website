@@ -88,6 +88,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     </div>
                 </div>
  
+                <p style="margin:-6px 0 14px; text-align:right; font-size:14px;"><a href="forgot_password.php">Quên mật khẩu?</a></p>
                 <button type="submit" class="btn">Đăng nhập</button>
             </form>
  

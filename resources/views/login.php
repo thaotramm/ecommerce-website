@@ -34,6 +34,7 @@ include 'header.php';
         <input type="hidden" name="redirect" value="<?= e($redirect) ?>">
         <label>Email <input type="email" name="email" value="<?= e($email) ?>" required autofocus></label>
         <label>Mật khẩu <input type="password" name="password" required></label>
+        <p class="hint" style="margin:-4px 0 12px; text-align:right;"><a href="forgot_password.php">Quên mật khẩu?</a></p>
         <button class="btn-primary" type="submit">Đăng nhập</button>
         <p class="hint">Chưa có tài khoản? <a href="register.php">Đăng ký ngay</a></p>
     </form>

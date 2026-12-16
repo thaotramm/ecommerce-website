@@ -1,20 +1,34 @@
 <?php
 require_once __DIR__ . '/db.php';
 if (session_status() === PHP_SESSION_NONE) session_start();
+require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/features_schema.php';
+ensure_features_schema($pdo);
 
 // ---- Biến thể ảnh/màu: mỗi (sản phẩm + ảnh được chọn) là 1 dòng riêng trong giỏ hàng ----
 // Tự thêm cột/chỉ mục còn thiếu (chạy 1 lần mỗi phiên). Có thể chạy tay: migration_variants.sql
 function ensure_variant_schema(PDO $pdo): void {
-    if (!empty($_SESSION['variant_schema_ok'])) return;
+    if (!empty($_SESSION['variant_schema_ok2'])) return;
     try {
+        // Ảnh sản phẩm gắn với 1 màu (người bán chọn khi đăng ảnh) -> khách chọn màu thì ảnh tự đổi theo
+        if (!$pdo->query("SHOW COLUMNS FROM product_images LIKE 'color'")->fetch()) {
+            $pdo->exec("ALTER TABLE product_images ADD COLUMN color VARCHAR(50) NULL DEFAULT NULL");
+        }
+        // Giỏ hàng: lưu biến thể (màu + kích cỡ) khách đã chọn
+        if (!$pdo->query("SHOW COLUMNS FROM cart_items LIKE 'variant_id'")->fetch()) {
+            $pdo->exec("ALTER TABLE cart_items ADD COLUMN variant_id INT(11) NOT NULL DEFAULT 0 AFTER image_id");
+        }
         if (!$pdo->query("SHOW COLUMNS FROM cart_items LIKE 'image_id'")->fetch()) {
             $pdo->exec("ALTER TABLE cart_items ADD COLUMN image_id INT(11) NOT NULL DEFAULT 0 AFTER product_id");
         }
         $idx = [];
         foreach ($pdo->query("SHOW INDEX FROM cart_items")->fetchAll() as $r) $idx[$r['Key_name']] = true;
-        if (!isset($idx['uq_cart_variant'])) {
-            // Thêm khóa mới (bắt đầu bằng customer_id nên vẫn thỏa khóa ngoại) rồi mới bỏ khóa cũ
-            $pdo->exec("ALTER TABLE cart_items ADD UNIQUE KEY uq_cart_variant (customer_id, product_id, image_id)");
+        if (!isset($idx['uq_cart_v2'])) {
+            // Khóa mới gồm cả biến thể (bắt đầu bằng customer_id nên vẫn thỏa khóa ngoại) rồi mới bỏ các khóa cũ
+            $pdo->exec("ALTER TABLE cart_items ADD UNIQUE KEY uq_cart_v2 (customer_id, product_id, image_id, variant_id)");
+        }
+        if (isset($idx['uq_cart_variant'])) {
+            $pdo->exec("ALTER TABLE cart_items DROP INDEX uq_cart_variant");
         }
         if (isset($idx['uq_cart'])) {
             $pdo->exec("ALTER TABLE cart_items DROP INDEX uq_cart");
@@ -22,12 +36,179 @@ function ensure_variant_schema(PDO $pdo): void {
         if (!$pdo->query("SHOW COLUMNS FROM order_items LIKE 'image_path'")->fetch()) {
             $pdo->exec("ALTER TABLE order_items ADD COLUMN image_path VARCHAR(255) NULL AFTER product_name");
         }
-        $_SESSION['variant_schema_ok'] = true;
+        $_SESSION['variant_schema_ok2'] = true;
     } catch (Throwable $e) {
         // Không chặn trang nếu thiếu quyền ALTER; hãy chạy migration_variants.sql thủ công
     }
 }
 ensure_variant_schema($pdo);
+
+// ---- Thanh toán chọn sản phẩm + biến thể màu/kích cỡ + mã giảm giá sản phẩm / phí ship ----
+// Tự thêm bảng/cột còn thiếu (chạy 1 lần mỗi phiên). Có thể chạy tay: migration_checkout.sql
+function ensure_checkout_schema(PDO $pdo): void {
+    if (!empty($_SESSION['checkout_schema_v2'])) return;
+    $ex = function (string $sql) use ($pdo) {
+        try { $pdo->exec($sql); } catch (Throwable $e) { error_log('checkout_schema: ' . $e->getMessage()); }
+    };
+    try {
+        $hasCol = function (string $t, string $c) use ($pdo): bool {
+            return (bool)$pdo->query("SHOW COLUMNS FROM `$t` LIKE " . $pdo->quote($c))->fetch();
+        };
+        // Biến thể: mỗi dòng = 1 cặp (màu, kích cỡ) của 1 sản phẩm, có tồn kho riêng
+        $ex("CREATE TABLE IF NOT EXISTS product_variants (
+            id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            product_id INT(11) NOT NULL,
+            color VARCHAR(50) NOT NULL DEFAULT '',
+            size VARCHAR(30) NOT NULL DEFAULT '',
+            price DECIMAL(12,0) NULL DEFAULT NULL,
+            stock INT(11) NOT NULL DEFAULT 0,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE KEY uq_variant (product_id, color, size),
+            KEY idx_product (product_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+        // Bảng biến thể tạo từ bản cũ: bổ sung cột giá riêng theo phân loại (NULL = dùng giá sản phẩm)
+        if (!$hasCol('product_variants', 'price')) $ex("ALTER TABLE product_variants ADD COLUMN price DECIMAL(12,0) NULL DEFAULT NULL AFTER size");
+        // Chi tiết đơn: lưu biến thể khách đã chọn
+        foreach ([['variant_id', 'INT(11) NULL'], ['variant_color', 'VARCHAR(50) NULL'], ['variant_size', 'VARCHAR(30) NULL']] as [$c, $ddl]) {
+            if (!$hasCol('order_items', $c)) $ex("ALTER TABLE order_items ADD COLUMN `$c` $ddl");
+        }
+        // Đơn hàng: tách riêng mã giảm phí vận chuyển
+        foreach ([['ship_discount', 'DECIMAL(12,0) NOT NULL DEFAULT 0'], ['ship_coupon_code', 'VARCHAR(30) NULL']] as [$c, $ddl]) {
+            if (!$hasCol('orders', $c)) $ex("ALTER TABLE orders ADD COLUMN `$c` $ddl");
+        }
+        // Mã giảm phí vận chuyển (người bán tạo trong "Mã giảm giá")
+        $ex("ALTER TABLE coupons MODIFY COLUMN discount_type ENUM('percent','fixed','shipping') NOT NULL DEFAULT 'percent'");
+        $_SESSION['checkout_schema_v2'] = true;
+    } catch (Throwable $e) {
+        // thiếu quyền ALTER/CREATE -> chạy tay migration_checkout.sql
+    }
+}
+ensure_checkout_schema($pdo);
+
+/** Biến thể màu/kích cỡ của các sản phẩm: [product_id => [[id,color,size,price,stock], ...]]. price = null -> dùng giá sản phẩm. Bảng chưa có -> []. */
+function get_product_variants(PDO $pdo, array $productIds): array {
+    $productIds = array_values(array_unique(array_filter(array_map('intval', $productIds))));
+    if (!$productIds) return [];
+    try {
+        $in = implode(',', array_fill(0, count($productIds), '?'));
+        $st = $pdo->prepare("SELECT id, product_id, color, size, price, stock FROM product_variants WHERE product_id IN ($in) ORDER BY id");
+        $st->execute($productIds);
+        $map = [];
+        foreach ($st->fetchAll() as $r) {
+            $map[(int)$r['product_id']][] = ['id' => (int)$r['id'], 'color' => (string)$r['color'], 'size' => (string)$r['size'],
+                'price' => ($r['price'] !== null && (float)$r['price'] > 0) ? (float)$r['price'] : null, 'stock' => (int)$r['stock']];
+        }
+        return $map;
+    } catch (Throwable $e) {
+        return [];
+    }
+}
+
+/**
+ * Ảnh theo màu của các sản phẩm: [product_id => [màu(viết thường) => ['id' => image_id, 'path' => đường dẫn, 'url' => URL]]].
+ * Mỗi màu lấy ảnh đầu tiên (ưu tiên ảnh chính). Cột color chưa có -> [].
+ */
+function get_product_color_images(PDO $pdo, array $productIds): array {
+    $productIds = array_values(array_unique(array_filter(array_map('intval', $productIds))));
+    if (!$productIds) return [];
+    try {
+        $in = implode(',', array_fill(0, count($productIds), '?'));
+        $st = $pdo->prepare("SELECT id, product_id, image_path, color FROM product_images
+                             WHERE product_id IN ($in) AND color IS NOT NULL AND color <> ''
+                             ORDER BY is_primary DESC, sort_order ASC, id ASC");
+        $st->execute($productIds);
+        $map = [];
+        foreach ($st->fetchAll() as $r) {
+            $k = mb_strtolower(trim((string)$r['color']), 'UTF-8');
+            if (!isset($map[(int)$r['product_id']][$k])) {
+                $map[(int)$r['product_id']][$k] = ['id' => (int)$r['id'], 'path' => (string)$r['image_path'], 'url' => resolve_product_image_url($r['image_path'])];
+            }
+        }
+        return $map;
+    } catch (Throwable $e) {
+        return [];
+    }
+}
+
+/** Chọn biến thể mặc định cho 1 dòng giỏ: ưu tiên id khách đã chọn, rồi biến thể đủ hàng đầu tiên. (Khớp với buildVariant() trong checkout.php) */
+function pick_variant(array $vs, int $wantedId, int $qty): ?array {
+    if (!$vs) return null;
+    foreach ($vs as $v) if ($v['id'] === $wantedId) return $v;
+    foreach ($vs as $v) if ($v['stock'] >= $qty) return $v;
+    foreach ($vs as $v) if ($v['stock'] > 0) return $v;
+    return $vs[0];
+}
+
+/**
+ * Áp GIÁ THEO BIẾN THỂ lên các dòng giỏ hàng (màu không đổi giá, kích cỡ có thể đổi giá).
+ * $picks = [cart_id => variant_id] khách đã chọn (trống -> biến thể mặc định).
+ * Sửa trực tiếp $items (price, subtotal, variant) và trả về danh sách biến thể đã kèm 'eff_price' (giá thực tế khi chọn biến thể đó).
+ */
+function checkout_prepare_variants(PDO $pdo, array &$items, array $picks): array {
+    $vmap = get_product_variants($pdo, array_column($items, 'product_id'));
+    $cimg = get_product_color_images($pdo, array_column($items, 'product_id'));
+    $basePrice = [];
+    foreach ($items as $it) $basePrice[(int)$it['product_id']] = (float)$it['price'];   // giá sản phẩm (đã trừ khuyến mãi)
+    foreach ($vmap as $pid => &$list) {
+        foreach ($list as &$v) {
+            $v['eff_price'] = $v['price'] !== null ? $v['price'] : ($basePrice[$pid] ?? 0);
+            // Ảnh của màu này (rỗng nếu người bán chưa gán ảnh cho màu)
+            $v['image'] = $cimg[$pid][mb_strtolower($v['color'], 'UTF-8')]['url'] ?? '';
+        }
+        unset($v);
+    }
+    unset($list);
+    foreach ($items as &$it) {
+        $it['variant'] = null;
+        $vs = $vmap[(int)$it['product_id']] ?? [];
+        if (!$vs) continue;
+        // Khách chọn ở bước thanh toán -> ưu tiên; không thì dùng biến thể đã chọn lúc thêm vào giỏ
+        $wanted = (int)($picks[(int)$it['cart_id']] ?? 0);
+        if ($wanted <= 0) $wanted = (int)($it['variant_id'] ?? 0);
+        $v = pick_variant($vs, $wanted, (int)$it['quantity']);
+        $it['variant'] = $v;
+        $it['price'] = (float)$v['eff_price'];
+        $it['subtotal'] = $it['price'] * (int)$it['quantity'];
+        // Ảnh đổi theo màu của biến thể
+        $ci = $cimg[(int)$it['product_id']][mb_strtolower($v['color'], 'UTF-8')] ?? null;
+        if ($ci) { $it['image_raw'] = $ci['path']; $it['image_url'] = $ci['url']; }   // image_id/variant_id giữ nguyên: là khóa dòng trong giỏ
+        // Cảnh báo tồn kho theo biến thể (khách có thể đổi phân loại khác)
+        $it['variant_warn'] = null;
+        if ($v['stock'] <= 0) $it['variant_warn'] = 'Phân loại này đã hết hàng, vui lòng chọn phân loại khác';
+        elseif ($v['stock'] < (int)$it['quantity']) $it['variant_warn'] = 'Phân loại này chỉ còn ' . $v['stock'] . ' sản phẩm';
+    }
+    unset($it);
+    return $vmap;
+}
+
+/**
+ * Dữ liệu cho hộp thoại "chọn phân loại" ở danh sách sản phẩm: [product_id => [name, base, variants, images]].
+ * Chỉ gồm các sản phẩm có phân loại màu/kích cỡ; sản phẩm thường thêm thẳng vào giỏ.
+ */
+function build_quick_add_data(PDO $pdo, array $products): array {
+    if (!$products) return [];
+    $pids = array_map('intval', array_column($products, 'id'));
+    $pvMap = get_product_variants($pdo, $pids);
+    if (!$pvMap) return [];
+    $quick = [];
+    try {
+        $inQ = implode(',', array_fill(0, count($pids), '?'));
+        $stQ = $pdo->prepare("SELECT product_id, image_path, color FROM product_images WHERE product_id IN ($inQ) ORDER BY is_primary DESC, sort_order ASC, id ASC");
+        $stQ->execute($pids);
+        $qImgs = [];
+        foreach ($stQ->fetchAll() as $r) $qImgs[(int)$r['product_id']][] = ['url' => resolve_product_image_url($r['image_path']), 'color' => (string)($r['color'] ?? '')];
+    } catch (Throwable $e) { $qImgs = []; }
+    foreach ($products as $pr) {
+        $pid0 = (int)$pr['id'];
+        if (empty($pvMap[$pid0])) continue;
+        $base0 = (!empty($pr['sale_price']) && $pr['sale_price'] > 0 && $pr['sale_price'] < $pr['price']) ? (float)$pr['sale_price'] : (float)$pr['price'];
+        $quick[$pid0] = [
+            'name' => $pr['name'], 'base' => $base0, 'variants' => $pvMap[$pid0],
+            'images' => $qImgs[$pid0] ?? (!empty($pr['image']) ? [['url' => resolve_product_image_url($pr['image']), 'color' => '']] : []),
+        ];
+    }
+    return $quick;
+}
 
 const ORDER_STATUS = [
     'pending'   => 'Chờ xác nhận',
@@ -308,6 +489,18 @@ function require_login() {
     return $me;
 }
 
+/** Hoàn lại tồn kho biến thể (màu/kích cỡ) của 1 đơn khi bị hủy. $sellerId = chỉ hoàn phần hàng của shop đó. */
+function restock_order_variants(PDO $pdo, int $orderId, ?int $sellerId = null): void {
+    try {
+        $sql = 'SELECT oi.variant_id, SUM(oi.quantity) AS q FROM order_items oi JOIN products p ON p.id = oi.product_id
+                WHERE oi.order_id = ? AND oi.variant_id IS NOT NULL' . ($sellerId ? ' AND p.user_id = ?' : '') . ' GROUP BY oi.variant_id';
+        $st = $pdo->prepare($sql);
+        $st->execute($sellerId ? [$orderId, $sellerId] : [$orderId]);
+        $up = $pdo->prepare('UPDATE product_variants SET stock = stock + ? WHERE id = ?');
+        foreach ($st->fetchAll() as $r) $up->execute([(int)$r['q'], (int)$r['variant_id']]);
+    } catch (Throwable $e) { error_log('restock_order_variants: ' . $e->getMessage()); }
+}
+
 // ---- Giỏ hàng / thông báo ----
 function cart_count($cid) {
     global $pdo;
@@ -330,8 +523,8 @@ function notify($cid, $message, $link = null) {
 // Mỗi dòng = 1 sản phẩm + 1 ảnh/màu khách đã chọn (image_id)
 function get_cart($cid) {
     global $pdo;
-    $st = $pdo->prepare('SELECT c.id AS cart_id, c.quantity, c.image_id,
-                                p.id AS product_id, p.user_id AS seller_id, p.name, p.price, p.stock, p.status, p.image,
+      $st = $pdo->prepare('SELECT c.id AS cart_id, c.quantity, c.image_id, c.variant_id,
+                                p.id AS product_id, p.user_id AS seller_id, p.name, p.price, p.sale_price, p.stock, p.status, p.image,
                                 pi.image_path AS variant_image,
                                 (SELECT image_path FROM product_images WHERE product_id = p.id
                                  ORDER BY is_primary DESC, sort_order ASC, id ASC LIMIT 1) AS primary_image,
@@ -353,7 +546,13 @@ function get_cart($cid) {
         if ($it['status'] !== 'active')                              $it['problem'] = 'Sản phẩm đã ngừng bán';
         elseif ($it['stock'] <= 0)                                   $it['problem'] = 'Sản phẩm đã hết hàng';
         elseif ($qtyByProduct[$it['product_id']] > $it['stock'])     $it['problem'] = 'Chỉ còn ' . $it['stock'] . ' sản phẩm trong kho';
-        $it['subtotal'] = $it['price'] * $it['quantity'];
+
+        $effectivePrice = (!empty($it['sale_price']) && $it['sale_price'] > 0 && $it['sale_price'] < $it['price'])
+            ? (float)$it['sale_price']
+            : (float)$it['price'];
+        $it['price'] = $effectivePrice;
+        $it['subtotal'] = $effectivePrice * $it['quantity'];
+
         $raw = $it['variant_image'] ?: ($it['primary_image'] ?: $it['image']);
         $it['image_raw'] = (string)$raw;
         $it['image_url'] = resolve_product_image_url($raw);
@@ -396,3 +595,9 @@ function find_location($provinceId, $wardId) {
 function full_address($street, array $loc) {
     return trim($street) . ', ' . $loc['ward'] . ', ' . $loc['province'];
 }
+
+
+require_once __DIR__ . '/geo_lib.php';
+require_once __DIR__ . '/coupon_lib.php';
+require_once __DIR__ . '/vnpay_lib.php';
+require_once __DIR__ . '/password_reset_lib.php';

@@ -769,7 +769,7 @@ function order_badge($status, $labels) {
         <div class="page-head">
             <div>
                 <h1>Quản lý ngân hàng</h1>
-                <p>Thêm mã ID (VietQR / BIN) và tên ngân hàng để người bán chọn cấu hình tài khoản nhận chuyển khoản.</p>
+                <p>Thêm mã và tên ngân hàng để người bán chọn tài khoản nhận tiền đối soát cho các đơn thanh toán qua VNPay.</p>
             </div>
             <button type="button" class="btn" onclick="openBankDlg()">+ Thêm ngân hàng</button>
         </div>
@@ -791,7 +791,7 @@ function order_badge($status, $labels) {
         <div class="table-wrap">
             <table>
                 <thead>
-                    <tr><th>ID</th><th>Mã ID ngân hàng (VietQR/BIN)</th><th>Tên ngân hàng</th><th class="num">Shop đang dùng</th><th class="num">Thao tác</th></tr>
+                    <tr><th>ID</th><th>Mã ngân hàng</th><th>Tên ngân hàng</th><th class="num">Shop đang dùng</th><th class="num">Thao tác</th></tr>
                 </thead>
                 <tbody>
                 <?php foreach ($banks as $b): ?>
@@ -849,9 +849,9 @@ function order_badge($status, $labels) {
         <input type="hidden" name="id" id="bankId" value="0">
         <input type="hidden" name="back" value="<?= h(back_url()) ?>">
         <div class="field">
-            <label for="bankCode">Mã ID ngân hàng (VietQR / BIN)</label>
+            <label for="bankCode">Mã ngân hàng</label>
             <input type="text" id="bankCode" name="bank_code" maxlength="30" required placeholder="Ví dụ: VCB hoặc 970436">
-            <div class="hint">Mã chuẩn VietQR (VD: VCB, VBA, MB, TCB, BIDV...) hoặc mã BIN 6 số (VD: 970436).</div>
+            <div class="hint">Viết tắt ngân hàng (VD: VCB, VBA, MB, TCB, BIDV...) hoặc mã BIN 6 số (VD: 970436).</div>
         </div>
         <div class="field">
             <label for="bankName">Tên ngân hàng</label>

@@ -55,4 +55,8 @@ if (!function_exists('ensure_market_cols')) {
     }
 }
 try { ensure_market_cols($pdo); } catch (PDOException $e) { /* bỏ qua */ }
-?> 
+
+// ---- Bảng/cột cho mã giảm giá, VNPay, quên mật khẩu ----
+require_once __DIR__ . '/../config.php';
+require_once __DIR__ . '/../features_schema.php';
+ensure_features_schema($pdo);

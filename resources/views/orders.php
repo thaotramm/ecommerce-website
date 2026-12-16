@@ -18,6 +18,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $pdo->prepare("UPDATE orders SET status = 'cancelled' WHERE id = ?")->execute([$oid]);
             $pdo->prepare('UPDATE products p JOIN order_items oi ON oi.product_id = p.id
                            SET p.stock = p.stock + oi.quantity WHERE oi.order_id = ?')->execute([$oid]);
+            restock_order_variants($pdo, $oid);
+            release_coupon_for_order($pdo, $oid);
             notify($me['id'], 'Bạn đã hủy đơn hàng #' . $oid . '.', 'orders.php#order-' . $oid);
             flash('success', 'Đã hủy đơn hàng #' . $oid . '.');
         } elseif ($act === 'received' && $o['status'] === 'shipping') {
@@ -62,7 +64,7 @@ include 'header.php';
 
 $unpaidBankIds = [];
 foreach ($orders as $o) {
-    if ($o['payment_method'] === 'bank' && ($o['payment_status'] ?? 'unpaid') !== 'paid' && $o['status'] !== 'cancelled') {
+    if (in_array($o['payment_method'], ['bank', 'vnpay'], true) && ($o['payment_status'] ?? 'unpaid') !== 'paid' && $o['status'] !== 'cancelled') {
         $unpaidBankIds[] = (int)$o['id'];
     }
 }
@@ -72,9 +74,9 @@ foreach ($orders as $o) {
     <?php if (count($unpaidBankIds) > 1): ?>
         <div class="box" style="padding:14px 18px; margin-bottom:16px; background:#eff6ff; border:1px solid #bfdbfe; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
             <span style="font-size:14px; color:#1e3a8a;">
-                Bạn có <strong><?= count($unpaidBankIds) ?> đơn hàng chuyển khoản</strong> chưa thanh toán (mỗi shop sẽ có mã thanh toán VietQR riêng).
+                Bạn có <strong><?= count($unpaidBankIds) ?> đơn hàng thanh toán online</strong> chưa thanh toán — có thể thanh toán gộp một lần qua VNPay.
             </span>
-            <a href="payment_sandbox.php?orders=<?= implode(',', $unpaidBankIds) ?>" class="btn-small" style="background:#2563eb; color:#fff; text-decoration:none;">Thanh toán các đơn (tách mã theo shop) →</a>
+            <a href="payment.php?orders=<?= implode(',', $unpaidBankIds) ?>" class="btn-small" style="background:#2563eb; color:#fff; text-decoration:none;">Thanh toán các đơn qua VNPay →</a>
         </div>
     <?php endif; ?>
     <?php if (!$orders): ?>
@@ -97,16 +99,24 @@ foreach ($orders as $o) {
                 <span class="sum-prod">
                     <?= product_thumb(resolve_product_image_url($it['thumb'] ?? ''), $it['product_name'], 'cart-thumb cart-thumb-sm') ?>
                     <span><a href="product.php?id=<?= $it['product_id'] ?>"><?= e($it['product_name']) ?></a> × <?= (int)$it['quantity'] ?>
+                    <?php $vl = trim(($it['variant_color'] ?? '') . ' ' . ($it['variant_size'] ?? '')); if ($vl !== ''): ?><br><small style="color:#64748b;">Phân loại: <?= e(trim(implode(' / ', array_filter([$it['variant_color'] ?? '', $it['variant_size'] ?? ''])))) ?></small><?php endif; ?>
                     <?php if ($o['status'] === 'completed'): ?> · <a href="product.php?id=<?= $it['product_id'] ?>#danh-gia">Đánh giá</a><?php endif; ?>
                     </span>
                 </span>
                 <span><?= money($it['price'] * $it['quantity']) ?></span>
             </div>
         <?php endforeach; ?>
-                     <div class="sum-row total">
+        <?php if ((float)($o['shipping_fee'] ?? 0) > 0 || (float)($o['discount_amount'] ?? 0) > 0): ?>
+            <div class="sum-row" style="font-size:13px; color:#475569;"><span>Tiền hàng</span><span><?= money($o['subtotal'] > 0 ? $o['subtotal'] : $o['total']) ?></span></div>
+            <?php if ((float)$o['discount_amount'] > 0): ?>
+                <div class="sum-row" style="font-size:13px; color:#16a34a;"><span>Giảm giá <?= !empty($o['coupon_code']) ? '(' . e($o['coupon_code']) . ')' : '' ?></span><span>- <?= money($o['discount_amount']) ?></span></div>
+            <?php endif; ?>
+            <div class="sum-row" style="font-size:13px; color:#475569;"><span>Phí vận chuyển<?= !empty($o['distance_km']) ? ' (' . e($o['distance_km']) . ' km)' : '' ?></span><span><?= money($o['shipping_fee']) ?></span></div>
+        <?php endif; ?>
+        <div class="sum-row total">
             <span>
-                Tổng cộng (<?= $o['payment_method'] === 'cod' ? 'COD' : 'Chuyển khoản' ?>)
-                <?php if ($o['payment_method'] === 'bank'): ?>
+                Tổng cộng (<?= $o['payment_method'] === 'cod' ? 'COD' : 'VNPay' ?>)
+                <?php if ($o['payment_method'] !== 'cod'): ?>
                     <?php if (($o['payment_status'] ?? '') === 'paid'): ?>
                         · <strong style="color:#16a34a;">Đã thanh toán</strong>
                         <?php if (!empty($o['transaction_code'])): ?>
@@ -122,11 +132,15 @@ foreach ($orders as $o) {
             <span><?= money($o['total']) ?></span>
         </div>
 
-        <?php if ($o['payment_method'] === 'bank' && ($o['payment_status'] ?? 'unpaid') !== 'paid' && $o['status'] !== 'cancelled'): ?>
-            <div style="margin: 8px 0;">
-                <a href="payment_sandbox.php?orders=<?= (int)$o['id'] ?>" class="btn-small" style="background:#2563eb; color:#fff; text-decoration:none; display:inline-block;">Thanh toán ngay</a>
-            </div>
+        <?php $canTrack = $o['status'] !== 'cancelled' && (($o['payment_status'] ?? '') === 'paid' || ($o['payment_method'] === 'cod' && in_array($o['status'], ['confirmed', 'shipping', 'completed'], true))); ?>
+        <div style="margin: 8px 0; display:flex; gap:8px; flex-wrap:wrap;">
+        <?php if ($o['payment_method'] !== 'cod' && ($o['payment_status'] ?? 'unpaid') !== 'paid' && $o['status'] !== 'cancelled'): ?>
+            <a href="payment.php?orders=<?= (int)$o['id'] ?>" class="btn-small" style="background:#2563eb; color:#fff; text-decoration:none; display:inline-block;">Thanh toán ngay (VNPay)</a>
         <?php endif; ?>
+        <?php if ($canTrack): ?>
+            <a href="track_order.php?id=<?= (int)$o['id'] ?>" class="btn-small" style="background:#16a34a; color:#fff; text-decoration:none; display:inline-block;">📍 Theo dõi đơn hàng</a>
+        <?php endif; ?>
+        </div>
         <p class="hint">Giao tới: <?= e($o['receiver_name']) ?> · <?= e($o['phone']) ?> · <?= e($o['address']) ?></p>
 
         <?php if (in_array($o['status'], ['pending', 'shipping'], true)): ?>

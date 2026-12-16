@@ -100,6 +100,8 @@ if (!empty($products)) {
     }
 }
 
+$quick = build_quick_add_data($pdo, $products);
+
 function shop_qs(int $sellerId, array $over = []): string {
     $p = array_merge($_GET, ['id' => $sellerId], $over);
     $p = array_filter($p, fn($v) => $v !== '' && $v !== null && $v !== 0 && $v !== '0');
@@ -142,6 +144,25 @@ include 'header.php';
             </div>
         </div>
     </section>
+
+    <?php $shopCoupons = get_active_coupons($pdo, (int)$sellerId); ?>
+    <?php if ($shopCoupons): ?>
+    <section class="box" id="shop-coupons">
+        <h2>🏷 Mã giảm giá của shop</h2>
+        <div style="display:flex; flex-wrap:wrap; gap:10px;">
+            <?php foreach ($shopCoupons as $cp): ?>
+                <div style="border:1px dashed #ef4444; background:#fff5f5; border-radius:8px; padding:8px 12px; min-width:200px;">
+                    <div style="font-weight:700; color:#dc2626;"><?= e(coupon_discount_label($cp)) ?></div>
+                    <div style="font-size:12px; color:#64748b;">
+                        <?= $cp['product_ids'] ? 'Áp dụng ' . count($cp['product_ids']) . ' sản phẩm' : 'Toàn shop' ?>
+                        · <?= $cp['min_order'] > 0 ? 'Đơn từ ' . money($cp['min_order']) : 'Không tối thiểu' ?>
+                    </div>
+                    <code style="background:#fef3c7; padding:2px 8px; border-radius:4px; font-weight:700; display:inline-block; margin-top:6px;"><?= e($cp['code']) ?></code>
+                </div>
+            <?php endforeach; ?>
+        </div>
+    </section>
+    <?php endif; ?>
 
     <section class="shop-cat-section" id="shop-categories">
         <h2>Danh mục hàng của <?= e($seller['display_name']) ?></h2>
@@ -203,7 +224,9 @@ include 'header.php';
                             <span class="star"><?= $p['review_count'] ? '★ ' . $p['avg_rating'] . ' (' . $p['review_count'] . ')' : 'Chưa có đánh giá' ?></span>
                             <span>Đã bán <?= (int)$p['sold'] ?></span>
                         </p>
-                        <?php if ($p['stock'] > 0): ?>
+                        <?php if ($p['stock'] > 0 && !empty($quick[(int)$p['id']])): ?>
+                            <button class="btn-add-cart" type="button" data-quick="<?= (int)$p['id'] ?>">Thêm vào giỏ</button>
+                        <?php elseif ($p['stock'] > 0): ?>
                         <form method="post" action="cart_action.php">
                             <?= shop_csrf_field() ?>
                             <input type="hidden" name="action" value="add">
@@ -230,4 +253,5 @@ include 'header.php';
         <?php endif; ?>
     </section>
 </main>
+<?php $quickBack = shop_qs($sellerId); include 'quick_add.php'; ?>
 <?php include 'footer.php';

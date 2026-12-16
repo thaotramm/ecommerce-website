@@ -2,6 +2,49 @@
 session_start();
 require_once 'db.php';
 
+/* ---------- Biến thể màu / kích cỡ (bảng dùng chung với trang khách hàng) ---------- */
+function ensure_variant_table(PDO $pdo): void {
+    if (!empty($_SESSION['seller_variant_schema2'])) return;
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS product_variants (
+            id INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            product_id INT(11) NOT NULL,
+            color VARCHAR(50) NOT NULL DEFAULT '',
+            size VARCHAR(30) NOT NULL DEFAULT '',
+            price DECIMAL(12,0) NULL DEFAULT NULL,
+            stock INT(11) NOT NULL DEFAULT 0,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE KEY uq_variant (product_id, color, size),
+            KEY idx_product (product_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+        if (!$pdo->query("SHOW COLUMNS FROM product_images LIKE 'color'")->fetch()) {
+            $pdo->exec("ALTER TABLE product_images ADD COLUMN color VARCHAR(50) NULL DEFAULT NULL");
+        }
+        if (!$pdo->query("SHOW COLUMNS FROM product_variants LIKE 'price'")->fetch()) {
+            $pdo->exec("ALTER TABLE product_variants ADD COLUMN price DECIMAL(12,0) NULL DEFAULT NULL AFTER size");
+        }
+        foreach ([['variant_id', 'INT(11) NULL'], ['variant_color', 'VARCHAR(50) NULL'], ['variant_size', 'VARCHAR(30) NULL']] as [$c, $ddl]) {
+            if (!$pdo->query("SHOW COLUMNS FROM order_items LIKE " . $pdo->quote($c))->fetch()) $pdo->exec("ALTER TABLE order_items ADD COLUMN `$c` $ddl");
+        }
+        $_SESSION['seller_variant_schema2'] = true;
+    } catch (Throwable $e) { error_log('seller variant schema: ' . $e->getMessage()); }
+}
+ensure_variant_table($pdo);
+
+/** Hoàn lại tồn kho biến thể của 1 đơn khi bị hủy ($sellerId = chỉ hoàn phần hàng của shop đó). */
+if (!function_exists('restock_order_variants')) {
+    function restock_order_variants(PDO $pdo, int $orderId, ?int $sellerId = null): void {
+        try {
+            $sql = 'SELECT oi.variant_id, SUM(oi.quantity) AS q FROM order_items oi JOIN products p ON p.id = oi.product_id
+                    WHERE oi.order_id = ? AND oi.variant_id IS NOT NULL' . ($sellerId ? ' AND p.user_id = ?' : '') . ' GROUP BY oi.variant_id';
+            $st = $pdo->prepare($sql);
+            $st->execute($sellerId ? [$orderId, $sellerId] : [$orderId]);
+            $up = $pdo->prepare('UPDATE product_variants SET stock = stock + ? WHERE id = ?');
+            foreach ($st->fetchAll() as $r) $up->execute([(int)$r['q'], (int)$r['variant_id']]);
+        } catch (Throwable $e) { error_log('restock_order_variants: ' . $e->getMessage()); }
+    }
+}
+
 /* ---------- Kiểm tra đăng nhập & quyền ---------- */
 if (!isset($_SESSION['user_id'])) {
     header('Location: login.php');
@@ -119,7 +162,7 @@ function delete_image_file($name) {
 function format_images(array $rows) {
     $out = [];
     foreach ($rows as $r) {
-        $out[] = ['id' => (int)$r['id'], 'url' => UPLOAD_URL . rawurlencode($r['image_path']), 'primary' => (int)$r['is_primary'] === 1];
+        $out[] = ['id' => (int)$r['id'], 'url' => UPLOAD_URL . rawurlencode($r['image_path']), 'primary' => (int)$r['is_primary'] === 1, 'color' => (string)($r['color'] ?? '')];
     }
     return $out;
 }
@@ -139,17 +182,36 @@ function apply_image_changes(PDO $pdo, $pid, array $new_files, array $exts) {
         }
     }
 
+    // Màu hợp lệ = các màu trong bảng phân loại của sản phẩm (ảnh chỉ được gắn với màu đã có)
+    $validColors = [];
+    try {
+        $stc = $pdo->prepare("SELECT DISTINCT color FROM product_variants WHERE product_id = ? AND color <> ''");
+        $stc->execute([$pid]);
+        foreach ($stc->fetchAll(PDO::FETCH_COLUMN) as $c) $validColors[mb_strtolower($c)] = $c;
+    } catch (Throwable $e) {}
+    $pickColor = function ($raw) use ($validColors) {
+        $k = mb_strtolower(trim((string)$raw));
+        return ($k !== '' && isset($validColors[$k])) ? $validColors[$k] : null;
+    };
+
+    // 1b. Cập nhật màu của các ảnh đang có (ảnh bị xóa ở bước 1 thì không còn dòng để cập nhật)
+    $setColor = $pdo->prepare("UPDATE product_images SET color = ? WHERE id = ? AND product_id = ?");
+    foreach ((array)($_POST['img_color'] ?? []) as $imgId => $col) {
+        $setColor->execute([$pickColor($col), (int)$imgId, $pid]);
+    }
+
     // 2. Lưu ảnh mới
     if ($new_files) {
         ensure_upload_dir();
         $stmt = $pdo->prepare("SELECT COALESCE(MAX(sort_order), 0) FROM product_images WHERE product_id = ?");
         $stmt->execute([$pid]);
         $order = (int)$stmt->fetchColumn();
-        $ins = $pdo->prepare("INSERT INTO product_images (product_id, image_path, is_primary, sort_order) VALUES (?, ?, 0, ?)");
+        $newColors = array_values((array)($_POST['new_img_color'] ?? []));
+        $ins = $pdo->prepare("INSERT INTO product_images (product_id, image_path, is_primary, sort_order, color) VALUES (?, ?, 0, ?, ?)");
         foreach ($new_files as $i => $file) {
             $name = bin2hex(random_bytes(16)) . '.' . $exts[$i];
             if (move_uploaded_file($file['tmp_name'], UPLOAD_DIR . $name)) {
-                $ins->execute([$pid, $name, ++$order]);
+                $ins->execute([$pid, $name, ++$order, $pickColor($newColors[$i] ?? '')]);
             } else {
                 $warn = ' Một số ảnh không lưu được, hãy kiểm tra quyền ghi của thư mục uploads/products.';
             }
@@ -181,7 +243,16 @@ if (empty($_SESSION['csrf'])) {
 }
 $csrf = $_SESSION['csrf'];
 
-$page = in_array($_GET['page'] ?? '', ['stats', 'products', 'categories', 'orders', 'profile'], true) ? $_GET['page'] : 'products';
+$page = in_array($_GET['page'] ?? '', ['stats', 'products', 'categories', 'orders', 'messages', 'profile'], true) ? $_GET['page'] : 'products';
+
+$unread_chats = 0;
+try {
+    $stChatCnt = $pdo->prepare("SELECT COUNT(*) FROM chat_messages WHERE seller_id = ? AND sender_role = 'customer' AND is_read = 0");
+    $stChatCnt->execute([$uid]);
+    $unread_chats = (int)$stChatCnt->fetchColumn();
+} catch (Throwable $e) {
+    $unread_chats = 0;
+}
 $dialog_state = null;   // dùng để mở lại hộp thoại khi nhập sai
 $dialog_error = '';
 
@@ -232,8 +303,8 @@ case 'order_cancel':
         $insNotif = $pdo->prepare("INSERT INTO notifications (customer_id, message, link) VALUES (?, ?, ?)");
 
         // 3. KHI NGƯỜI BÁN XÁC NHẬN ĐƠN (pending -> shipping)
-        if ($action === 'order_confirm' && $order['status'] === 'pending') {
-            $pdo->prepare("UPDATE orders SET status = 'shipping' WHERE id = ?")->execute([$oid]);
+        if ($action === 'order_confirm' && in_array($order['status'], ['pending', 'confirmed'], true)) {
+            $pdo->prepare("UPDATE orders SET status = 'shipping', shipped_at = NOW() WHERE id = ?")->execute([$oid]);
             $insNotif->execute([$order['customer_id'], "Đơn hàng #$oid đã được người bán xác nhận và đang giao đến bạn.", "orders.php#order-$oid"]);
             flash('ok', "Đã xác nhận đơn hàng #$oid và chuyển sang trạng thái đang giao.");
 
@@ -244,12 +315,15 @@ case 'order_cancel':
             flash('ok', "Đơn hàng #$oid đã hoàn thành.");
 
         // 5. KHI HỦY ĐƠN (pending hoặc shipping -> cancelled): Hoàn kho & báo khách
-        } elseif ($action === 'order_cancel' && in_array($order['status'], ['pending', 'shipping'], true)) {
+        } elseif ($action === 'order_cancel' && in_array($order['status'], ['pending', 'confirmed', 'shipping'], true)) {
             $restock = $pdo->prepare("UPDATE products SET stock = stock + ? WHERE id = ? AND user_id = ?");
             foreach ($sellerItems as $item) {
                 $restock->execute([(int)$item['quantity'], (int)$item['product_id'], $uid]);
             }
+            restock_order_variants($pdo, $oid, $uid);
             $pdo->prepare("UPDATE orders SET status = 'cancelled' WHERE id = ?")->execute([$oid]);
+            $relCp = $pdo->prepare('SELECT id, coupon_id FROM coupon_usages WHERE order_id = ?'); $relCp->execute([$oid]);
+            foreach ($relCp->fetchAll() as $ru) { $pdo->prepare('UPDATE coupons SET used_count = GREATEST(0, used_count - 1) WHERE id = ?')->execute([$ru['coupon_id']]); $pdo->prepare('DELETE FROM coupon_usages WHERE id = ?')->execute([$ru['id']]); }
             $insNotif->execute([$order['customer_id'], "Đơn hàng #$oid đã bị người bán hủy.", "orders.php#order-$oid"]);
             flash('ok', "Đã hủy đơn hàng #$oid và hoàn lại số lượng tồn kho.");
         } else {
@@ -316,10 +390,45 @@ case 'order_cancel':
                 'name'        => trim($_POST['name'] ?? ''),
                 'description' => trim($_POST['description'] ?? ''),
                 'price'       => preg_replace('/\D/', '', (string)($_POST['price'] ?? '')),
+'sale_price'  => preg_replace('/\D/', '', (string)($_POST['sale_price'] ?? '')),
                 'stock'       => preg_replace('/\D/', '', (string)($_POST['stock'] ?? '')),
                 'category_id' => (int)($_POST['category_id'] ?? 0),
                 'status'      => (($_POST['status'] ?? '') === 'hidden') ? 'hidden' : 'active',
             ];
+
+            // --- Phân loại màu / kích cỡ ---
+            // Quy tắc giá: MÀU không đổi giá; KÍCH CỠ có thể đổi giá -> mọi phân loại cùng kích cỡ dùng chung 1 giá.
+            $variants = []; $vErr = '';
+            $vIdIn = (array)($_POST['v_id'] ?? []);   $vColIn = (array)($_POST['v_color'] ?? []); $vSizeIn = (array)($_POST['v_size'] ?? []);
+            $vPriceIn = (array)($_POST['v_price'] ?? []); $vStockIn = (array)($_POST['v_stock'] ?? []);
+            $vSeen = []; $sizePrice = [];
+            foreach ($vColIn as $i => $c) {
+                $color = trim((string)preg_replace('/\s+/u', ' ', (string)$c));
+                $size  = trim((string)preg_replace('/\s+/u', ' ', (string)($vSizeIn[$i] ?? '')));
+                $vp    = preg_replace('/\D/', '', (string)($vPriceIn[$i] ?? ''));
+                $vk    = preg_replace('/\D/', '', (string)($vStockIn[$i] ?? ''));
+                if ($color === '' && $size === '' && $vp === '' && ($vk === '' || $vk === '0')) continue;   // dòng trống
+                if ($color === '' && $size === '')                    { $vErr = 'Mỗi phân loại cần có màu hoặc kích cỡ.'; break; }
+                if (mb_strlen($color) > 50 || mb_strlen($size) > 30)  { $vErr = 'Tên màu tối đa 50 ký tự, kích cỡ tối đa 30 ký tự.'; break; }
+                if (strlen($vp) > 10 || strlen($vk) > 7)              { $vErr = 'Giá hoặc tồn kho của phân loại quá lớn.'; break; }
+                $key = mb_strtolower($color) . '|' . mb_strtolower($size);
+                if (isset($vSeen[$key]))                              { $vErr = 'Phân loại "' . trim($color . ' ' . $size) . '" bị trùng.'; break; }
+                $vSeen[$key] = true;
+                $sk = mb_strtolower($size);
+                if ($vp !== '' && (int)$vp > 0 && !isset($sizePrice[$sk])) $sizePrice[$sk] = (int)$vp;
+                $variants[] = ['id' => (int)($vIdIn[$i] ?? 0), 'color' => $color, 'size' => $size, 'sk' => $sk, 'stock' => (int)$vk];
+            }
+            if (!$vErr && count($variants) > 60) $vErr = 'Tối đa 60 phân loại cho mỗi sản phẩm.';
+            $vSum = 0;
+            foreach ($variants as &$vv) {
+                $vv['price'] = $sizePrice[$vv['sk']] ?? null;   // trống = dùng giá bán của sản phẩm
+                $vSum += $vv['stock'];
+            }
+            unset($vv);
+            // Có phân loại -> tồn kho sản phẩm = tổng tồn kho các phân loại
+            if ($variants) $f['stock'] = (string)$vSum;
+            $f['variants'] = array_map(fn($v) => ['id' => $v['id'], 'color' => $v['color'], 'size' => $v['size'],
+                                                  'price' => $v['price'] === null ? '' : (string)$v['price'], 'stock' => (string)$v['stock']], $variants);
             $err = '';
             if ($f['name'] === '') {
                 $err = 'Nhập tên sản phẩm.';
@@ -338,6 +447,8 @@ case 'order_cancel':
                     $err = 'Danh mục đã chọn không tồn tại.';
                 }
             }
+
+            if (!$err && $vErr) $err = $vErr;
 
             // --- Kiểm tra ảnh tải lên ---
             $new_files = normalize_files('images');
@@ -379,23 +490,54 @@ case 'order_cancel':
                 break;
             }
             $cat = $f['category_id'] > 0 ? $f['category_id'] : null;
-            if ($id) {
-                $stmt = $pdo->prepare(
-                    "UPDATE products SET name = ?, description = ?, price = ?, stock = ?, category_id = ?, status = ?
-                     WHERE id = ? AND user_id = ?"
-                );
-                $stmt->execute([$f['name'], $f['description'] ?: null, $f['price'], $f['stock'], $cat, $f['status'], $id, $uid]);
-                $pid = $id;
-                flash('ok', 'Đã lưu thay đổi sản phẩm.');
-            } else {
-                $stmt = $pdo->prepare(
-                    "INSERT INTO products (user_id, category_id, name, description, price, stock, status)
-                     VALUES (?, ?, ?, ?, ?, ?, ?)"
-                );
-                $stmt->execute([$uid, $cat, $f['name'], $f['description'] ?: null, $f['price'], $f['stock'], $f['status']]);
-                $pid = (int)$pdo->lastInsertId();
-                flash('ok', 'Đã thêm sản phẩm "' . $f['name'] . '".');
+            
+                   $sale_price = !empty($_POST['sale_price']) && (float)$_POST['sale_price'] > 0 ? (float)$_POST['sale_price'] : null;
+        if ($sale_price !== null && $sale_price >= (float)$f['price']) {
+            $sale_price = null;
+        }
+
+        if ($id) {
+            $stmt = $pdo->prepare(
+                "UPDATE products SET name = ?, description = ?, price = ?, sale_price = ?, stock = ?, category_id = ?, status = ?
+                 WHERE id = ? AND user_id = ?"
+            );
+            $stmt->execute([$f['name'], $f['description'] ?: null, $f['price'], $sale_price, $f['stock'], $cat, $f['status'], $id, $uid]);
+            $pid = $id;
+            flash('ok', 'Đã lưu thay đổi sản phẩm.');
+        } else {
+            $stmt = $pdo->prepare(
+                "INSERT INTO products (user_id, category_id, name, description, price, sale_price, stock, status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            );
+            $stmt->execute([$uid, $cat, $f['name'], $f['description'] ?: null, $f['price'], $sale_price, $f['stock'], $f['status']]);
+            $pid = (int)$pdo->lastInsertId();
+            flash('ok', 'Đã thêm sản phẩm "' . $f['name'] . '".');
+        }
+
+            // Đồng bộ phân loại: xóa dòng đã bỏ, cập nhật dòng cũ (giữ nguyên id), thêm dòng mới
+            try {
+                $pdo->beginTransaction();
+                $st = $pdo->prepare('SELECT id FROM product_variants WHERE product_id = ?');
+                $st->execute([$pid]);
+                $existIds = array_map('intval', $st->fetchAll(PDO::FETCH_COLUMN));
+                $keepIds = [];
+                foreach ($variants as $v) if ($v['id'] > 0 && in_array($v['id'], $existIds, true)) $keepIds[] = $v['id'];
+                foreach (array_diff($existIds, $keepIds) as $delId) {
+                    $pdo->prepare('DELETE FROM product_variants WHERE id = ? AND product_id = ?')->execute([$delId, $pid]);
+                }
+                $updV = $pdo->prepare('UPDATE product_variants SET color = ?, size = ?, price = ?, stock = ? WHERE id = ? AND product_id = ?');
+                $insV = $pdo->prepare('INSERT INTO product_variants (product_id, color, size, price, stock) VALUES (?,?,?,?,?)');
+                foreach ($variants as $v) {
+                    if ($v['id'] > 0 && in_array($v['id'], $existIds, true)) $updV->execute([$v['color'], $v['size'], $v['price'], $v['stock'], $v['id'], $pid]);
+                    else $insV->execute([$pid, $v['color'], $v['size'], $v['price'], $v['stock']]);
+                }
+                $pdo->commit();
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                error_log('save variants: ' . $e->getMessage());
+                flash('error', 'Đã lưu sản phẩm nhưng chưa lưu được phân loại màu/kích cỡ (có thể bị trùng màu + kích cỡ).');
             }
+
             $warn = apply_image_changes($pdo, $pid, $new_files, $exts);
             if ($warn) { flash('error', 'Đã lưu sản phẩm nhưng:' . $warn); }
             shop_redirect('index.php?page=products');
@@ -557,7 +699,7 @@ case 'order_cancel':
 
             $pdo->prepare("UPDATE users_new SET bank_id = ?, bank_account_no = ?, bank_account_name = ? WHERE id = ?")
                 ->execute([$bank_id, $bank_account_no, $bank_account_name !== '' ? $bank_account_name : null, $uid]);
-            flash('ok', 'Đã lưu thông tin tài khoản ngân hàng nhận thanh toán.');
+            flash('ok', 'Đã lưu tài khoản nhận tiền đối soát VNPay.');
             shop_redirect('index.php?page=profile');
 
     }
@@ -607,6 +749,19 @@ if ($products) {
     $stmt->execute($ids);
     foreach ($stmt->fetchAll() as $r) { $images_by_product[(int)$r['product_id']][] = $r; }
 }
+$variants_by_product = [];
+if ($products) {
+    try {
+        $ids = array_map('intval', array_column($products, 'id'));
+        $in = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $pdo->prepare("SELECT id, product_id, color, size, price, stock FROM product_variants WHERE product_id IN ($in) ORDER BY id");
+        $stmt->execute($ids);
+        foreach ($stmt->fetchAll() as $r) {
+            $variants_by_product[(int)$r['product_id']][] = ['id' => (int)$r['id'], 'color' => (string)$r['color'], 'size' => (string)$r['size'],
+                'price' => ($r['price'] !== null && (float)$r['price'] > 0) ? (string)(int)$r['price'] : '', 'stock' => (string)(int)$r['stock']];
+        }
+    } catch (Throwable $e) { error_log('load variants: ' . $e->getMessage()); }
+}
 $filtering = ($q !== '' || $cat_filter !== '');
 $role_label = $_SESSION['role'] === 'admin' ? 'Quản trị viên' : 'Người bán';
 
@@ -614,7 +769,7 @@ $role_label = $_SESSION['role'] === 'admin' ? 'Quản trị viên' : 'Người b
 // Lấy thống kê và danh sách đơn hàng của người bán
 $stmt = $pdo->prepare(
     "SELECT COUNT(*) AS total_orders,
-            COALESCE(SUM(status = 'pending'), 0) AS pending_orders
+            COALESCE(SUM(status IN ('pending','confirmed')), 0) AS pending_orders
      FROM orders WHERE seller_id = ?"
 );
 $stmt->execute([$uid]);
@@ -628,7 +783,7 @@ if ($page === 'orders') {
     $stmt = $pdo->prepare(
         "SELECT * FROM orders
          WHERE seller_id = ?
-         ORDER BY FIELD(status, 'pending', 'shipping', 'completed', 'cancelled'), created_at DESC"
+         ORDER BY FIELD(status, 'pending', 'confirmed', 'shipping', 'completed', 'cancelled'), created_at DESC"
     );
     $stmt->execute([$uid]);
     $orders = $stmt->fetchAll();
@@ -821,6 +976,10 @@ if ($page === 'stats') {
         .img-item img, .img-preview img { width: 96px; height: 96px; object-fit: cover; border-radius: 8px; border: 1px solid #dfe5e2; display: block; }
         .img-item label { display: flex; align-items: center; gap: 4px; margin-top: 4px; font-weight: 500; cursor: pointer; }
         .img-item input { width: auto; margin: 0; }
+        .img-item select.img-color, .img-new select.img-color { width: 96px; margin-top: 4px; padding: 4px 6px; font-size: 12px; border: 1px solid #dfe5e2; border-radius: 6px; background: #fff; }
+        .img-preview { align-items: flex-start; }
+        .img-new { width: 96px; font-size: 12px; }
+        .img-new img { width: 96px !important; height: 96px !important; }
         .img-preview img { width: 64px; height: 64px; }
         .dlg input[type=file] { width: 100%; padding: 8px; }
         .img-zoom { cursor: zoom-in; }
@@ -860,6 +1019,12 @@ if ($page === 'stats') {
             </a>
             <a href="index.php?page=orders" <?= $page === 'orders' ? 'aria-current="page"' : '' ?>>
                 Đơn hàng <span class="count" <?= $pending_orders > 0 ? 'style="background:#dc2626;color:#fff;"' : '' ?>><?= $total_orders ?></span>
+            </a>
+            <a href="coupons.php">
+                Mã giảm giá
+            </a>
+              <a href="index.php?page=messages" <?= $page === 'messages' ? 'aria-current="page"' : '' ?>>
+                Tin nhắn <?php if ($unread_chats > 0): ?><span class="count" id="navChatBadge" style="background:#dc2626;color:#fff;"><?= $unread_chats ?></span><?php else: ?><span class="count" id="navChatBadge" style="display:none;">0</span><?php endif; ?>
             </a>
         </nav>
 
@@ -1022,12 +1187,15 @@ if ($page === 'stats') {
                         </tr>
                     </thead>
                     <tbody>
-                    <?php foreach ($products as $p):
+                        <?php foreach ($products as $p):
                         $item = [
                             'id' => (int)$p['id'], 'name' => $p['name'], 'description' => (string)$p['description'],
-                            'price' => (string)(int)$p['price'], 'stock' => (string)(int)$p['stock'],
+                            'price' => (string)(int)$p['price'],
+                            'sale_price' => !empty($p['sale_price']) ? (string)(int)$p['sale_price'] : '',
+                            'stock' => (string)(int)$p['stock'],
                             'category_id' => $p['category_id'] ? (string)$p['category_id'] : '', 'status' => $p['status'],
                             'images' => format_images($images_by_product[(int)$p['id']] ?? []),
+                            'variants' => $variants_by_product[(int)$p['id']] ?? [],
                         ];
                         $imgs = $images_by_product[(int)$p['id']] ?? [];
                     ?>
@@ -1170,6 +1338,7 @@ if ($page === 'stats') {
                     <?php 
                     $status_text = [
                         'pending'   => 'Chờ xác nhận',
+                        'confirmed' => 'Đã thanh toán - chờ giao',
                         'shipping'  => 'Đang giao',
                         'completed' => 'Hoàn thành',
                         'cancelled' => 'Đã hủy',
@@ -1202,6 +1371,9 @@ if ($page === 'stats') {
                                         <?php endif; ?>
                                         <div>
                                             <?= h($it['product_name']) ?> <strong>× <?= (int)$it['quantity'] ?></strong>
+                                            <?php $vLabel = implode(' / ', array_filter([$it['variant_color'] ?? '', $it['variant_size'] ?? ''])); if ($vLabel !== ''): ?>
+                                                <br><small><strong>Phân loại: <?= h($vLabel) ?></strong></small>
+                                            <?php endif; ?>
                                             <?php if ($o['status'] === 'pending'): ?>
                                                 <br><small class="muted">(Kho còn: <?= (int)$it['current_stock'] ?>)</small>
                                             <?php endif; ?>
@@ -1211,14 +1383,17 @@ if ($page === 'stats') {
                             </td>
                             <td class="num">
                                 <strong><?= money($o['total']) ?></strong><br>
-                                <?php if (($o['payment_method'] ?? 'cod') === 'bank'): ?>
+                                <?php if ((float)($o['shipping_fee'] ?? 0) > 0 || (float)($o['discount_amount'] ?? 0) > 0): ?>
+                                    <small class="muted">Ship <?= money($o['shipping_fee']) ?><?= (float)$o['discount_amount'] > 0 ? ' · Giảm ' . money($o['discount_amount']) . (!empty($o['coupon_code']) ? ' (' . h($o['coupon_code']) . ')' : '') : '' ?><?= !empty($o['distance_km']) ? ' · ' . h($o['distance_km']) . ' km' : '' ?></small><br>
+                                <?php endif; ?>
+                                <?php if (in_array(($o['payment_method'] ?? 'cod'), ['bank', 'vnpay'], true)): ?>
                                     <?php if (($o['payment_status'] ?? '') === 'paid'): ?>
-                                        <small style="color:#16a34a; font-weight:600;">Đã thanh toán (CK)</small>
+                                        <small style="color:#16a34a; font-weight:600;">Đã thanh toán VNPay</small>
                                         <?php if (!empty($o['transaction_code'])): ?>
                                             <br><small class="muted" style="font-size:11px;"><?= h($o['transaction_code']) ?></small>
                                         <?php endif; ?>
                                     <?php else: ?>
-                                        <small style="color:#d97706;">Chưa thanh toán (CK)</small>
+                                        <small style="color:#d97706;">Chưa thanh toán (VNPay)</small>
                                     <?php endif; ?>
                                 <?php else: ?>
                                     <small class="muted">COD</small>
@@ -1235,7 +1410,7 @@ if ($page === 'stats') {
                             </td>
                             <td>
                                 <div class="actions">
-                                    <?php if ($o['status'] === 'pending'): ?>
+                                    <?php if (in_array($o['status'], ['pending', 'confirmed'], true)): ?>
                                         <form method="POST" action="index.php?page=orders" data-confirm="Xác nhận đơn #<?= $oid ?> và trừ số lượng tồn kho?">
     <input type="hidden" name="csrf" value="<?= h($csrf) ?>">
     <input type="hidden" name="action" value="order_confirm">
@@ -1428,7 +1603,7 @@ if ($page === 'stats') {
                 </form>
             </div>
 
-            <!-- Cột phải: Đổi mật khẩu & Tài khoản ngân hàng -->
+            <!-- Cột phải: Đổi mật khẩu & Thanh toán VNPay -->
             <div style="display:flex; flex-direction:column; gap:20px;">
                 <!-- Khung 2: Đổi mật khẩu -->
                 <div class="table-wrap" style="padding: 24px;">
@@ -1456,17 +1631,37 @@ if ($page === 'stats') {
                     </form>
                 </div>
 
-                <!-- Khung 3: Tài khoản ngân hàng nhận thanh toán -->
+                <!-- Khung 3: Thanh toán VNPay -->
                 <div class="table-wrap" style="padding: 24px;">
                     <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:14px;">
-                        <h2 style="margin:0; font-size:18px;">Tài khoản ngân hàng</h2>
+                        <h2 style="margin:0; font-size:18px;">Thanh toán VNPay</h2>
+                        <?php if ($seller['bank_id'] > 0 && $seller['bank_account_no'] !== ''): ?>
+                            <span class="badge badge-on">Đang hoạt động</span>
+                        <?php else: ?>
+                            <span class="badge" style="background:var(--warn-bg);color:var(--warn);">Cần đăng ký tài khoản nhận tiền</span>
+                        <?php endif; ?>
+                    </div>
+                    <p class="muted" style="font-size:13px; margin-top:0; margin-bottom:10px;">
+                        Khách thanh toán online qua cổng <strong>VNPay</strong> (quét mã QR bằng app ngân hàng, thẻ ATM hoặc Internet Banking).
+                        Cổng VNPay do sàn cấu hình chung, bạn <strong>không cần</strong> tạo mã QR hay nhập thông tin VNPay riêng.
+                    </p>
+                    <ul class="muted" style="font-size:13px; margin:0 0 18px; padding-left:18px; line-height:1.6;">
+                        <li>Đơn thanh toán VNPay thành công sẽ tự chuyển sang <strong>Đã xác nhận</strong>.</li>
+                        <li>Đơn chưa thanh toán hiển thị “Chưa thanh toán (VNPay)” trong mục Đơn hàng — chỉ chuẩn bị hàng khi đã thanh toán.</li>
+                        <?php if (!($seller['bank_id'] > 0 && $seller['bank_account_no'] !== '')): ?>
+                            <li>Bạn cần đăng ký tài khoản nhận tiền bên dưới thì khách mới thanh toán VNPay được cho shop của bạn.</li>
+                        <?php endif; ?>
+                    </ul>
+
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
+                        <h3 style="margin:0; font-size:15px;">Tài khoản nhận tiền đối soát</h3>
                         <?php if ($seller['bank_id'] > 0 && $seller['bank_account_no'] !== ''): ?>
                             <span class="badge badge-on">Đã cấu hình</span>
                         <?php else: ?>
                             <span class="badge" style="background:var(--warn-bg);color:var(--warn);">Chưa cấu hình</span>
                         <?php endif; ?>
                     </div>
-                    <p class="muted" style="font-size:13px; margin-top:0; margin-bottom:16px;">Khách hàng sẽ chuyển khoản đúng số tiền đơn hàng trực tiếp về tài khoản này qua mã VietQR.</p>
+                    <p class="muted" style="font-size:13px; margin-top:0; margin-bottom:16px;">Sàn dùng tài khoản này để đối soát và chuyển lại tiền các đơn đã thanh toán qua VNPay cho gian hàng.</p>
 
                     <form method="POST" action="index.php?page=profile">
                         <input type="hidden" name="csrf" value="<?= h($csrf) ?>">
@@ -1492,10 +1687,10 @@ if ($page === 'stats') {
                         <div class="field">
                             <label for="s-bank-name">Tên chủ tài khoản (tùy chọn)</label>
                             <input type="text" id="s-bank-name" name="bank_account_name" value="<?= h($seller['bank_account_name']) ?>" maxlength="120" placeholder="Ví dụ: NGUYEN VAN A">
-                            <div class="hint">Viết hoa không dấu để hiển thị trên mã VietQR (để trống sẽ tự dùng tên gian hàng).</div>
+                            <div class="hint">Viết hoa không dấu (để trống sẽ dùng tên gian hàng).</div>
                         </div>
 
-                        <button type="submit" class="btn" style="width:100%; margin-top:8px;">Lưu tài khoản ngân hàng</button>
+                        <button type="submit" class="btn" style="width:100%; margin-top:8px;">Lưu tài khoản nhận tiền</button>
                     </form>
                 </div>
             </div>
@@ -1547,8 +1742,366 @@ if ($page === 'stats') {
         })();
         </script>
 
-<?php endif; ?>
+<?php elseif ($page === 'messages'): ?>
 
+        <div class="page-head">
+            <div>
+                <h1>Tin nhắn khách hàng</h1>
+                <p>Trò chuyện và tư vấn trực tiếp với khách hàng theo từng sản phẩm.</p>
+            </div>
+        </div>
+
+        <style>
+            .seller-chat-wrap {
+                display: grid;
+                grid-template-columns: 330px 1fr;
+                height: 600px;
+                background: #fff;
+                border: 1px solid #e2e8f0;
+                border-radius: 12px;
+                overflow: hidden;
+            }
+            @media (max-width: 820px) {
+                .seller-chat-wrap { grid-template-columns: 1fr; height: auto; }
+                .sc-list { max-height: 260px; }
+                .sc-main { height: 480px; }
+            }
+            .sc-list {
+                border-right: 1px solid #e2e8f0;
+                overflow-y: auto;
+                background: #f8fafc;
+            }
+            .sc-item {
+                display: flex;
+                gap: 10px;
+                padding: 12px 14px;
+                border-bottom: 1px solid #e2e8f0;
+                cursor: pointer;
+                transition: background .15s;
+                align-items: center;
+            }
+            .sc-item:hover { background: #f1f5f9; }
+            .sc-item.active { background: #ecfdf5; border-left: 3px solid #16a34a; }
+            .sc-item img, .sc-item .sc-noimg {
+                width: 46px;
+                height: 46px;
+                border-radius: 8px;
+                object-fit: cover;
+                border: 1px solid #cbd5e1;
+                background: #fff;
+                flex-shrink: 0;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                font-size: 18px;
+            }
+            .sc-item-info { flex: 1; min-width: 0; }
+            .sc-item-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+            .sc-cust { font-weight: 700; font-size: 13.5px; color: #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+            .sc-time { font-size: 11px; color: #64748b; flex-shrink: 0; }
+            .sc-prod { font-size: 12px; color: #15803d; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 2px 0; }
+            .sc-last { font-size: 12.5px; color: #475569; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+            .sc-unread {
+                background: #dc2626;
+                color: #fff;
+                font-size: 11px;
+                font-weight: 700;
+                padding: 2px 7px;
+                border-radius: 999px;
+                flex-shrink: 0;
+            }
+            .sc-main {
+                display: flex;
+                flex-direction: column;
+                background: #fff;
+                min-width: 0;
+            }
+            .sc-head {
+                padding: 12px 16px;
+                border-bottom: 1px solid #e2e8f0;
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+                background: #fff;
+            }
+            .sc-head-prod {
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                min-width: 0;
+            }
+            .sc-head-prod img {
+                width: 42px;
+                height: 42px;
+                border-radius: 8px;
+                object-fit: cover;
+                border: 1px solid #e2e8f0;
+            }
+            .sc-messages {
+                flex: 1;
+                padding: 16px;
+                overflow-y: auto;
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+                background: #f1f5f9;
+            }
+            .smsg {
+                max-width: 74%;
+                padding: 9px 13px;
+                border-radius: 12px;
+                font-size: 13.5px;
+                line-height: 1.45;
+                word-wrap: break-word;
+                white-space: pre-wrap;
+            }
+            .smsg-seller {
+                align-self: flex-end;
+                background: #16a34a;
+                color: #fff;
+                border-bottom-right-radius: 3px;
+            }
+            .smsg-customer {
+                align-self: flex-start;
+                background: #fff;
+                color: #1e293b;
+                border: 1px solid #e2e8f0;
+                border-bottom-left-radius: 3px;
+            }
+            .smsg-bot {
+                align-self: flex-start;
+                background: #eff6ff;
+                color: #1e3a8a;
+                border: 1px solid #bfdbfe;
+                border-bottom-left-radius: 3px;
+            }
+            .smsg-time {
+                display: block;
+                font-size: 10.5px;
+                opacity: .72;
+                margin-top: 4px;
+                text-align: right;
+            }
+            .sc-reply {
+                display: flex;
+                gap: 8px;
+                padding: 12px 14px;
+                border-top: 1px solid #e2e8f0;
+                background: #fff;
+            }
+            .sc-reply input {
+                flex: 1;
+                border: 1px solid #cbd5e1;
+                border-radius: 8px;
+                padding: 9px 12px;
+                font-size: 14px;
+                font-family: inherit;
+            }
+            .sc-empty {
+                flex: 1;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                color: #64748b;
+                font-size: 14px;
+                padding: 24px;
+                text-align: center;
+            }
+        </style>
+
+        <div class="seller-chat-wrap">
+            <div class="sc-list" id="scThreadList">
+                <div class="sc-empty">Đang tải danh sách trò chuyện...</div>
+            </div>
+
+            <div class="sc-main">
+                <div class="sc-head" id="scHeader" style="display:none;">
+                    <div class="sc-head-prod">
+                        <img id="scHeadImg" src="" alt="" style="display:none;">
+                        <div style="min-width:0;">
+                            <div style="font-weight:700; color:#0f172a; font-size:14.5px;" id="scHeadCust"></div>
+                            <div style="font-size:12.5px; color:#15803d; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" id="scHeadProd"></div>
+                        </div>
+                    </div>
+                    <a id="scHeadLink" href="#" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">Xem sản phẩm</a>
+                </div>
+
+                <div class="sc-messages" id="scMessages">
+                    <div class="sc-empty">Chọn một cuộc trò chuyện bên trái để xem tin nhắn theo sản phẩm.</div>
+                </div>
+
+                <form class="sc-reply" id="scReplyForm" style="display:none;" onsubmit="sendSellerReply(event)">
+                    <input type="text" id="scReplyInput" maxlength="1000" placeholder="Nhập tin nhắn trả lời khách hàng..." autocomplete="off">
+                    <button type="submit" class="btn" id="scReplyBtn">Gửi</button>
+                </form>
+            </div>
+        </div>
+
+        <script>
+        (function () {
+            const API_URL = '../chat_api.php';
+            let threads = [];
+            let activePid = 0;
+            let activeCid = 0;
+            let lastCount = -1;
+
+            function esc(s) {
+                const d = document.createElement('div');
+                d.textContent = s == null ? '' : String(s);
+                return d.innerHTML;
+            }
+
+            function renderThreads() {
+                const box = document.getElementById('scThreadList');
+                if (!box) return;
+                if (!threads.length) {
+                    box.innerHTML = '<div class="sc-empty">Chưa có khách hàng nào nhắn tin.</div>';
+                    return;
+                }
+                let totalUnread = 0;
+                box.innerHTML = threads.map(t => {
+                    totalUnread += (t.unread_count || 0);
+                    const isAct = (Number(t.product_id) === activePid && Number(t.customer_id) === activeCid);
+                    const imgHtml = t.product_thumb
+                        ? `<img src="${esc(t.product_thumb)}" alt="">`
+                        : `<div class="sc-noimg">📦</div>`;
+                    const badgeHtml = t.unread_count > 0 ? `<span class="sc-unread">${t.unread_count}</span>` : '';
+                    return `
+                        <div class="sc-item ${isAct ? 'active' : ''}" onclick="selectSellerThread(${Number(t.product_id)}, ${Number(t.customer_id)})">
+                            ${imgHtml}
+                            <div class="sc-item-info">
+                                <div class="sc-item-top">
+                                    <span class="sc-cust">${esc(t.customer_name)}</span>
+                                    <span class="sc-time">${esc(t.last_time)}</span>
+                                </div>
+                                <div class="sc-prod">SP: ${esc(t.product_name)}</div>
+                                <div class="sc-last">${esc(t.last_message)}</div>
+                            </div>
+                            ${badgeHtml}
+                        </div>
+                    `;
+                }).join('');
+
+                const navBadge = document.getElementById('navChatBadge');
+                if (navBadge) {
+                    navBadge.textContent = totalUnread;
+                    navBadge.style.display = totalUnread > 0 ? '' : 'none';
+                    navBadge.style.background = totalUnread > 0 ? '#dc2626' : '';
+                                     navBadge.style.color = totalUnread > 0 ? '#fff' : '';
+                }
+            }
+
+            async function loadThreads(autoOpenFirst = false) {
+                try {
+                    const res = await fetch(`${API_URL}?role=seller&action=threads`);
+                    const data = await res.json();
+                    if (!data.ok) return;
+                    threads = data.threads || [];
+                    threads.forEach(t => {
+                        if (t.product_thumb && !t.product_thumb.startsWith('http')) t.product_thumb = '../' + t.product_thumb;
+                    });
+                    renderThreads();
+                    if (autoOpenFirst && threads.length && !activePid) {
+                        selectSellerThread(Number(threads[0].product_id), Number(threads[0].customer_id));
+                    }
+                } catch (e) {}
+            }
+
+            window.selectSellerThread = async function (pid, cid) {
+                activePid = pid;
+                activeCid = cid;
+                lastCount = -1;
+
+                const t = threads.find(x => Number(x.product_id) === pid && Number(x.customer_id) === cid);
+                if (t) {
+                    t.unread_count = 0;
+                    document.getElementById('scHeader').style.display = 'flex';
+                    document.getElementById('scReplyForm').style.display = 'flex';
+                    document.getElementById('scHeadCust').textContent = `${t.customer_name} (${t.customer_email || ''})`;
+                    document.getElementById('scHeadProd').textContent = `Sản phẩm: ${t.product_name}`;
+                    document.getElementById('scHeadLink').href = `../product.php?id=${pid}`;
+
+                    const img = document.getElementById('scHeadImg');
+                    if (t.product_thumb) {
+                        img.src = t.product_thumb;
+                        img.style.display = 'block';
+                    } else {
+                        img.style.display = 'none';
+                    }
+                }
+                renderThreads();
+                await loadMessages();
+                document.getElementById('scReplyInput')?.focus();
+            };
+
+            async function loadMessages() {
+                if (!activePid || !activeCid) return;
+                try {
+                    const res = await fetch(`${API_URL}?role=seller&action=fetch&product_id=${activePid}&customer_id=${activeCid}`);
+                    const data = await res.json();
+                    if (!data.ok) return;
+
+                    const msgs = data.messages || [];
+                    const box = document.getElementById('scMessages');
+                    const atBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 60;
+
+                    box.innerHTML = msgs.map(m => {
+                        const cls = m.sender_role === 'seller' ? 'smsg-seller' : (m.sender_role === 'bot' ? 'smsg-bot' : 'smsg-customer');
+                        return `<div class="smsg ${cls}">${esc(m.message)}<span class="smsg-time">${esc(m.time || '')}</span></div>`;
+                    }).join('');
+
+                    if (atBottom || msgs.length !== lastCount) {
+                        box.scrollTop = box.scrollHeight;
+                    }
+                    lastCount = msgs.length;
+                } catch (e) {}
+            }
+
+            window.sendSellerReply = async function (e) {
+                e.preventDefault();
+                if (!activePid || !activeCid) return;
+
+                const inp = document.getElementById('scReplyInput');
+                const btn = document.getElementById('scReplyBtn');
+                const text = (inp.value || '').trim();
+                if (!text) return;
+
+                inp.value = '';
+                btn.disabled = true;
+                try {
+                    const fd = new FormData();
+                    fd.append('role', 'seller');
+                    fd.append('action', 'send');
+                    fd.append('product_id', String(activePid));
+                    fd.append('customer_id', String(activeCid));
+                    fd.append('message', text);
+
+                    const res = await fetch(API_URL, { method: 'POST', body: fd });
+                    const data = await res.json();
+                    if (data.ok) {
+                        await loadMessages();
+                        await loadThreads(false);
+                    } else if (data.msg) {
+                        alert(data.msg);
+                    }
+                } catch (err) {
+                } finally {
+                    btn.disabled = false;
+                    inp.focus();
+                }
+            };
+
+            loadThreads(true);
+            setInterval(() => {
+                loadThreads(false);
+                if (activePid && activeCid) loadMessages();
+            }, 3000);
+        })();
+        </script>
+
+
+<?php endif; ?>
     </main>
 </div>
 
@@ -1575,25 +2128,21 @@ if ($page === 'stats') {
             <label for="p-desc">Mô tả</label>
             <textarea id="p-desc" name="description"></textarea>
         </div>
-        <div class="row2">
+               <div class="row2">
             <div class="field">
-                <label for="p-price">Giá bán (đồng)</label>
+                <label for="p-price">Giá bán gốc (đồng)</label>
                 <input type="text" id="p-price" name="price" inputmode="numeric" placeholder="150000" required>
             </div>
             <div class="field">
-                <label for="p-stock">Số lượng tồn kho</label>
-                <input type="text" id="p-stock" name="stock" inputmode="numeric" value="0" required>
+                <label for="edit_sale_price">Giá khuyến mãi (đồng)</label>
+                <input type="number" id="edit_sale_price" name="sale_price" min="0" placeholder="Để trống nếu không giảm">
             </div>
         </div>
         <div class="row2">
             <div class="field">
-                <label for="p-cat">Danh mục</label>
-                <select id="p-cat" name="category_id">
-                    <option value="">Chưa phân loại</option>
-                    <?php foreach ($categories as $c): ?>
-                        <option value="<?= (int)$c['id'] ?>"><?= h($c['name']) ?></option>
-                    <?php endforeach; ?>
-                </select>
+                <label for="p-stock">Số lượng tồn kho</label>
+                <input type="text" id="p-stock" name="stock" inputmode="numeric" value="0" required>
+                <div class="hint" id="p-stock-hint" style="display:none;">Tự tính = tổng tồn kho các phân loại bên dưới.</div>
             </div>
             <div class="field">
                 <label for="p-status">Trạng thái</label>
@@ -1603,6 +2152,45 @@ if ($page === 'stats') {
                 </select>
             </div>
         </div>
+        <div class="field">
+            <label for="p-cat">Danh mục</label>
+            <select id="p-cat" name="category_id">
+                <option value="">Chưa phân loại</option>
+                <?php foreach ($categories as $c): ?>
+                    <option value="<?= (int)$c['id'] ?>"><?= h($c['name']) ?></option>
+                <?php endforeach; ?>
+            </select>
+        </div>
+
+
+        <style>
+            .vbox { border:1px solid #e2e8f0; border-radius:10px; padding:12px; background:#f8fafc; }
+            .vgen { display:grid; grid-template-columns:1fr 1fr auto; gap:8px; align-items:end; margin:8px 0; }
+            .vgen label { font-size:12px; color:#64748b; display:block; margin-bottom:2px; }
+            .vt { width:100%; border-collapse:collapse; margin:6px 0; }
+            .vt th { text-align:left; font-size:12px; color:#64748b; font-weight:600; padding:2px 4px; }
+            .vt td { padding:3px 3px; }
+            .vt input[type=text] { width:100%; box-sizing:border-box; padding:7px 8px; font-size:14px; }
+            .vt .v-del { border:0; background:none; color:#dc2626; font-size:20px; line-height:1; cursor:pointer; padding:0 6px; }
+            .vtip { font-size:12px; color:#64748b; margin:4px 0 0; }
+        </style>
+        <div class="field">
+            <label>Phân loại hàng (màu / kích cỡ)</label>
+            <div class="vbox">
+                <div class="vtip" style="margin:0 0 6px;">Nhập các màu và kích cỡ rồi bấm <strong>Tạo bảng</strong>. <strong>Màu không đổi giá</strong>; <strong>kích cỡ có thể có giá riêng</strong> (nhập giá cho 1 dòng, các dòng cùng kích cỡ tự lấy theo). Để trống giá = dùng giá bán của sản phẩm.</div>
+                <div class="vgen">
+                    <div><label for="v-colors">Các màu (cách nhau bằng dấu phẩy)</label><input type="text" id="v-colors" placeholder="Đen, Trắng, Xanh navy"></div>
+                    <div><label for="v-sizes">Các kích cỡ (cách nhau bằng dấu phẩy)</label><input type="text" id="v-sizes" placeholder="S, M, L"></div>
+                    <button type="button" class="btn btn-ghost btn-sm" id="v-gen">Tạo bảng</button>
+                </div>
+                <table class="vt" id="v-table" style="display:none;">
+                    <thead><tr><th>Màu</th><th>Kích cỡ</th><th>Giá bán (đ)</th><th>Tồn kho</th><th></th></tr></thead>
+                    <tbody></tbody>
+                </table>
+                <button type="button" class="btn btn-ghost btn-sm" id="v-add">+ Thêm 1 phân loại</button>
+                <p class="vtip">Khách sẽ chọn màu / kích cỡ ở bước thanh toán; tồn kho và giá được tính theo phân loại đã chọn. Không có phân loại nào = bán như bình thường.</p>
+            </div>
+        </div>
 
         <div class="field">
             <label for="p-images">Ảnh sản phẩm</label>
@@ -1610,6 +2198,7 @@ if ($page === 'stats') {
             <div class="img-preview"></div>
             <input type="file" id="p-images" name="images[]" accept="image/jpeg,image/png,image/webp,image/gif" multiple>
             <div class="hint">JPG, PNG, WEBP hoặc GIF, tối đa 3MB/ảnh, tối đa <?= MAX_IMG_PER_PRODUCT ?> ảnh. Ảnh đầu tiên được dùng làm ảnh chính nếu bạn chưa chọn.</div>
+            <div class="hint"><strong>Gán màu cho ảnh:</strong> ở mỗi ảnh chọn đúng màu (lấy từ bảng Phân loại phía trên). Khách chọn màu nào thì ảnh sản phẩm của màu đó sẽ hiện ra, trong giỏ hàng và thanh toán cũng vậy.</div>
         </div>
 
         <div class="dlg-foot">
@@ -1671,8 +2260,40 @@ function renderImages(dlg, images) {
         var c = document.createElement('input');
         c.type = 'checkbox'; c.name = 'delete_images[]'; c.value = im.id;
         l2.appendChild(c); l2.appendChild(document.createTextNode('Xóa ảnh'));
-        item.appendChild(img); item.appendChild(l1); item.appendChild(l2);
+        var sel = makeColorSelect(dlg, 'img_color[' + im.id + ']', im.color || '');
+        item.appendChild(img); item.appendChild(l1); item.appendChild(l2); item.appendChild(sel);
         box.appendChild(item);
+    });
+}
+
+/* Danh sách màu hiện có trong bảng phân loại (cập nhật theo lúc người bán gõ) */
+function imgColors(dlg) {
+    var out = [];
+    dlg.querySelectorAll('#v-table tbody [name="v_color[]"]').forEach(function (inp) {
+        var c = inp.value.trim();
+        if (c && out.map(function (x) { return x.toLowerCase(); }).indexOf(c.toLowerCase()) < 0) out.push(c);
+    });
+    return out;
+}
+function fillColorSelect(sel, colors, current) {
+    sel.innerHTML = '';
+    var o0 = document.createElement('option'); o0.value = ''; o0.textContent = '— Màu: không gán —'; sel.appendChild(o0);
+    colors.forEach(function (c) { var o = document.createElement('option'); o.value = c; o.textContent = c; sel.appendChild(o); });
+    var idx = colors.map(function (x) { return x.toLowerCase(); }).indexOf((current || '').toLowerCase());
+    sel.value = idx >= 0 ? colors[idx] : '';
+}
+function makeColorSelect(dlg, name, current) {
+    var sel = document.createElement('select');
+    sel.className = 'img-color'; sel.name = name; sel.title = 'Màu của ảnh này';
+    sel.dataset.want = current || '';
+    sel.addEventListener('change', function () { sel.dataset.want = sel.value; });   // nhớ lựa chọn của người bán
+    fillColorSelect(sel, imgColors(dlg), current);
+    return sel;
+}
+function refreshColorSelects(dlg) {
+    var colors = imgColors(dlg);
+    dlg.querySelectorAll('select.img-color').forEach(function (sel) {
+        fillColorSelect(sel, colors, sel.dataset.want || '');
     });
 }
 
@@ -1680,12 +2301,100 @@ var imgInput = document.getElementById('p-images');
 if (imgInput) {
     imgInput.addEventListener('change', function () {
         var prev = imgInput.closest('.field').querySelector('.img-preview');
+        var dlg = imgInput.closest('dialog');
         prev.innerHTML = '';
         Array.prototype.forEach.call(imgInput.files, function (file) {
+            var wrap = document.createElement('div');
+            wrap.className = 'img-new';
             var img = document.createElement('img');
             img.src = URL.createObjectURL(file); img.alt = '';
-            prev.appendChild(img);
+            wrap.appendChild(img);
+            // new_img_color[] đi theo đúng thứ tự các tệp được chọn
+            wrap.appendChild(makeColorSelect(dlg, 'new_img_color[]', ''));
+            prev.appendChild(wrap);
         });
+    });
+}
+
+/* ---------- Phân loại màu / kích cỡ ---------- */
+function vRows(dlg) { return Array.prototype.slice.call(dlg.querySelectorAll('#v-table tbody tr')); }
+function vField(tr, n) { return tr.querySelector('[name="' + n + '[]"]'); }
+function vAddRow(dlg, v) {
+    v = v || {};
+    var tr = document.createElement('tr');
+    tr.innerHTML =
+        '<td><input type="hidden" name="v_id[]"><input type="text" name="v_color[]" maxlength="50" placeholder="VD: Đen"></td>' +
+        '<td><input type="text" name="v_size[]" maxlength="30" placeholder="VD: M"></td>' +
+        '<td><input type="text" name="v_price[]" inputmode="numeric" placeholder="Giá chung"></td>' +
+        '<td><input type="text" name="v_stock[]" inputmode="numeric" value="0"></td>' +
+        '<td><button type="button" class="v-del" title="Xóa phân loại" aria-label="Xóa">&times;</button></td>';
+    vField(tr, 'v_id').value = v.id || '';
+    vField(tr, 'v_color').value = v.color || '';
+    vField(tr, 'v_size').value = v.size || '';
+    vField(tr, 'v_price').value = v.price || '';
+    vField(tr, 'v_stock').value = (v.stock !== undefined && v.stock !== null && v.stock !== '') ? v.stock : '0';
+    dlg.querySelector('#v-table tbody').appendChild(tr);
+}
+function vRefresh(dlg) {
+    refreshColorSelects(dlg);
+    var rows = vRows(dlg), has = rows.length > 0;
+    dlg.querySelector('#v-table').style.display = has ? '' : 'none';
+    var stock = dlg.querySelector('#p-stock'), hint = dlg.querySelector('#p-stock-hint');
+    stock.readOnly = has;
+    hint.style.display = has ? '' : 'none';
+    if (has) {
+        var sum = 0;
+        rows.forEach(function (tr) { sum += parseInt((vField(tr, 'v_stock').value || '0').replace(/\D/g, ''), 10) || 0; });
+        stock.value = sum;
+    }
+}
+function vRenderAll(dlg, list) {
+    dlg.querySelector('#v-table tbody').innerHTML = '';
+    (list || []).forEach(function (v) { vAddRow(dlg, v); });
+    vRefresh(dlg);
+}
+function vInitDialog(dlg) {
+    if (dlg.dataset.vInit) return;
+    dlg.dataset.vInit = '1';
+    var norm = function (x) { return (x || '').trim().toLowerCase(); };
+    dlg.querySelector('#v-add').addEventListener('click', function () { vAddRow(dlg); vRefresh(dlg); });
+    dlg.querySelector('#v-gen').addEventListener('click', function () {
+        var split = function (id) { return dlg.querySelector(id).value.split(',').map(function (x) { return x.trim(); }).filter(function (x, i, a) { return x && a.indexOf(x) === i; }); };
+        var colors = split('#v-colors'), sizes = split('#v-sizes');
+        if (!colors.length && !sizes.length) return;
+        if (!colors.length) colors = [''];
+        if (!sizes.length) sizes = [''];
+        var have = {}, priceBySize = {};
+        vRows(dlg).forEach(function (tr) {
+            have[norm(vField(tr, 'v_color').value) + '|' + norm(vField(tr, 'v_size').value)] = true;
+            var p = vField(tr, 'v_price').value.trim();
+            if (p && !priceBySize[norm(vField(tr, 'v_size').value)]) priceBySize[norm(vField(tr, 'v_size').value)] = p;
+        });
+        colors.forEach(function (c) { sizes.forEach(function (sz) {
+            if (have[norm(c) + '|' + norm(sz)]) return;
+            vAddRow(dlg, { color: c, size: sz, price: priceBySize[norm(sz)] || '', stock: '0' });
+        }); });
+        dlg.querySelector('#v-colors').value = ''; dlg.querySelector('#v-sizes').value = '';
+        vRefresh(dlg);
+    });
+    var tb = dlg.querySelector('#v-table tbody');
+    tb.addEventListener('click', function (e) {
+        if (e.target.classList.contains('v-del')) { e.target.closest('tr').remove(); vRefresh(dlg); }
+    });
+    tb.addEventListener('change', function (e) { if (e.target.name === 'v_color[]') refreshColorSelects(dlg); });
+    tb.addEventListener('input', function (e) {
+        var tr = e.target.closest('tr'), n = e.target.name;
+        if (n === 'v_stock[]') vRefresh(dlg);
+        if (n === 'v_price[]') {   // cùng kích cỡ -> cùng giá (màu không đổi giá)
+            var sz = norm(vField(tr, 'v_size').value);
+            vRows(dlg).forEach(function (o) { if (o !== tr && norm(vField(o, 'v_size').value) === sz) vField(o, 'v_price').value = e.target.value; });
+        }
+    });
+    tb.addEventListener('change', function (e) {
+        if (e.target.name !== 'v_size[]') return;   // đổi kích cỡ -> lấy giá của kích cỡ đó nếu đã có
+        var tr = e.target.closest('tr'), sz = norm(e.target.value);
+        var other = vRows(dlg).filter(function (o) { return o !== tr && norm(vField(o, 'v_size').value) === sz && vField(o, 'v_price').value.trim(); })[0];
+        if (other) vField(tr, 'v_price').value = vField(other, 'v_price').value;
     });
 }
 
@@ -1693,10 +2402,11 @@ function openDialog(dlg, data) {
     var f = dlg.querySelector('form');
     f.reset();
     f.elements['id'].value = data.id || '';
-    ['name', 'description', 'price', 'stock', 'category_id', 'status'].forEach(function (k) {
+    ['name', 'description', 'price', 'sale_price', 'stock', 'category_id', 'status'].forEach(function (k) {
         if (f.elements[k] && data[k] !== undefined && data[k] !== null) f.elements[k].value = data[k];
     });
     renderImages(dlg, data.images || []);
+    if (dlg.querySelector('#v-table')) { vInitDialog(dlg); vRenderAll(dlg, data.variants || []); }
     var editing = !!data.id;
     dlg.querySelector('.dlg-title').textContent = editing ? dlg.dataset.editTitle : dlg.dataset.newTitle;
     dlg.querySelector('.dlg-submit').textContent = editing ? 'Lưu thay đổi' : dlg.dataset.newTitle;

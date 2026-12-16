@@ -143,3 +143,28 @@ ALTER TABLE users_new
   ADD COLUMN IF NOT EXISTS bank_id INT(11) NULL AFTER shop_name,
   ADD COLUMN IF NOT EXISTS bank_account_no VARCHAR(50) NULL AFTER bank_id,
   ADD COLUMN IF NOT EXISTS bank_account_name VARCHAR(120) NULL AFTER bank_account_no;
+
+SELECT id, full_name, email FROM customers WHERE email = 'doanthuythaotram@gmail.com';
+UPDATE customers SET email = LOWER(TRIM(email));
+
+
+
+
+ALTER TABLE products 
+ADD COLUMN sale_price DECIMAL(15,2) NULL DEFAULT NULL AFTER price;
+
+ALTER TABLE coupons 
+MODIFY COLUMN discount_type ENUM('percent', 'fixed', 'shipping') NOT NULL DEFAULT 'percent';
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    product_id INT NOT NULL,
+    customer_id INT NOT NULL,
+    seller_id INT NOT NULL,
+    sender_role ENUM('customer', 'seller') NOT NULL,
+    message TEXT NOT NULL,
+    is_read TINYINT(1) DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_chat_thread (product_id, customer_id, seller_id),
+    INDEX idx_seller_unread (seller_id, is_read)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
